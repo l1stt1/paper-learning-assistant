@@ -43,6 +43,8 @@
     "tests/legacy_fixtures.py",
     "tests/synthetic_library.py",
     "tests/test_backup.py",
+    "tests/test_comparison_deletion.py",
+    "tests/test_comparison_evidence.py",
     "tests/test_export_scope.py",
     "tests/test_installer.py",
     "tests/test_launcher.py",

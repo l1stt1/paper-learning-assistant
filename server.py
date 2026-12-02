@@ -768,6 +768,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_data({"comparison": self.lib.capture_comparison(body)})
             if path == "/api/comparison/retry":
                 return self.send_data({"comparison": self.lib.start_comparison(body.get("comparison_id"))})
+            if path == "/api/comparison/delete":
+                return self.send_data(self.lib.delete_comparison(body.get("comparison_id")))
             self.lib.article(body["article_id"])
             if path == "/api/state":
                 return self.send_data({"state": self.lib.update_state(body)})
