@@ -280,6 +280,14 @@ class LibraryFeatures:
             db.execute("INSERT INTO relations VALUES(?,?,?)", (relation["id"], relation["created_at"], json.dumps(relation, ensure_ascii=False)))
         return relation
 
+    def delete_personal_relation(self, rid):
+        if not isinstance(rid, str) or not rid:
+            raise ValueError("请选择要删除的个人联想")
+        with self.network_db() as db:
+            if not db.execute("DELETE FROM relations WHERE id=?", (rid,)).rowcount:
+                raise ValueError("个人联想不存在，请刷新关系")
+        return {"deleted_id": rid}
+
     def comparisons(self, include_history=False):
         with self.lock, self.network_db() as db:
             summaries = self.study_comparisons(include_history=include_history)

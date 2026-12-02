@@ -101,6 +101,22 @@ class ZoteroIntegrationTests(unittest.TestCase):
         self.lib.zotero_export_guide("existing-paper", preview, job)
         return job
 
+    def test_detail_link_and_export_read_all_pages(self):
+        complete = self.api.get
+        def rows(route):
+            # Put the matching article last so a one-page read misses it.
+            values = complete(urlsplit(route).path)
+            return list(reversed(values)) if urlsplit(route).path == "items/top" else values
+        with patch.object(self.api, "get", side_effect=lambda route: rows(route)[:1]), patch.object(self.api, "get_all", side_effect=rows):
+            self.assertEqual([r["key"] for r in self.lib.zotero_article("existing-paper")["candidates"]], ["PAPERAAA"])
+            self.link()
+            self.assertEqual(self.lib.zotero_article("existing-paper")["notes"][0]["key"], "NOTESAAA")
+            self.api.fail_after_write = True
+            preview = self.lib.zotero_guide_preview("existing-paper")
+            self.assertEqual(self.export_sync(preview)["status"], "failed")
+            self.assertEqual(self.export_sync(preview)["status"], "completed")
+            self.assertEqual(len(self.api.writes), 1)
+
     def test_same_doi_links_without_replacing_reader_or_learning(self):
         pdf_before = (self.root / "reading.pdf").read_bytes()
         manifest_before = (self.root / "articles.json").read_bytes()

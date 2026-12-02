@@ -171,15 +171,22 @@ export function createTopicsManager({ api, getLibrary, canChange, onChange, refr
 
   async function loadTags(preferred = "") {
     const serial = ++state.tagSerial;
-    const select = $("topic-source-tag"); select.replaceChildren(node("option", "", "正在读取标签…")); select.disabled = true;
+    const select = $("topic-source-tag"), placeholder = node("option", "", "正在读取标签…");
+    placeholder.value = ""; select.replaceChildren(placeholder); select.disabled = true;
     try {
       const payload = await api(`/api/zotero/tags?collection=${encodeURIComponent($("topic-source-collection").value)}`);
       if (serial !== state.tagSerial) return;
       const blank = node("option", "", "选择标签"); blank.value = ""; select.replaceChildren(blank);
       list(payload.tags).forEach((tag) => { const option = node("option", "", tag); option.value = tag; select.append(option); });
       if (preferred && list(payload.tags).includes(preferred)) select.value = preferred;
-      if (preferred && !list(payload.tags).includes(preferred)) status("topic-source-status", "原绑定标签目前不在可用来源中，请核对 Zotero 后重新选择。", true);
-    } catch (error) { if (serial === state.tagSerial) status("topic-source-status", error.message, true); }
+      if (preferred && !list(payload.tags).includes(preferred)) {
+        status("topic-source-status", "原绑定标签目前不在可用来源中，请核对 Zotero 后重新选择。", true); return false;
+      }
+      return true;
+    } catch (error) {
+      if (serial === state.tagSerial) { placeholder.textContent = "标签读取失败"; status("topic-source-status", error.message, true); }
+      return false;
+    }
     finally { if (serial === state.tagSerial) select.disabled = state.sourceBusy; }
   }
 
@@ -209,7 +216,7 @@ export function createTopicsManager({ api, getLibrary, canChange, onChange, refr
       list(payload.collections).forEach((entry) => { const option = node("option", "", entry.path || entry.name); option.value = entry.key; $("topic-source-collection").append(option); });
       $("topic-source-collection").value = source?.collection_key || collectionKey || "";
       if ((source?.collection_key || collectionKey) && !$("topic-source-collection").value) throw new Error("所选 Zotero 分类当前不可用，请核对分类后重新选择。已加入的文章继续保留。");
-      if ($("topic-source-kind").value === "tag") await loadTags(source?.tag || "");
+      if ($("topic-source-kind").value === "tag" && !await loadTags(source?.tag || "")) return;
       status("topic-source-status", "选择来源后预览。这里只读取书目与附件信息，不生成导读或调用 AI。");
     } catch (error) { if (serial === state.sourceSerial) status("topic-source-status", `${error.message} 已加入主题的文章仍可离线阅读。`, true); }
     finally { if (serial === state.sourceSerial) { sourceBusy(false); sourceFields(); } }

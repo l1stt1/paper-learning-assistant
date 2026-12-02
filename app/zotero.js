@@ -66,16 +66,31 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
     activate();
   }
 
-  function showSelector() {
+  function clearDetail(message) {
     state.detailSerial += 1; state.viewerSerial += 1; state.detail = null; state.selectedKey = "";
+    state.resizeObserver?.disconnect(); clearTimeout(state.resizeTimer);
     state.pdfReader?.resetDocument();
+    $("zotero-details").replaceChildren(node("p", "empty-state", message));
+  }
+
+  function showSelector() {
     setMode("add");
-    $("zotero-details").replaceChildren(node("p", "empty-state", "选择要加入学习的文献，再核对具体 PDF。"));
-    if (!state.loaded || !state.available) refresh(); else renderItems();
+    clearDetail("选择要加入学习的文献，再核对具体 PDF。");
+    if (!state.loaded || !state.available || !state.items) refresh(); else renderItems();
+  }
+
+  function clearCatalog() {
+    state.items = null;
+    state.listSerial += 1;
+    $("zotero-items").replaceChildren();
+    $("zotero-item-count").textContent = "";
+    if (state.mode === "add") clearDetail("请选择当前分类中的文献。");
   }
 
   async function refresh() {
     const serial = ++state.refreshSerial;
+    clearCatalog();
+    $("zotero-collection").disabled = true;
     $("zotero-refresh").disabled = true;
     status("zotero-status", "正在连接本机 Zotero…");
     try {
@@ -96,12 +111,15 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
         $("zotero-collection").append(option);
       });
       if ([...$("zotero-collection").options].some((option) => option.value === previous)) $("zotero-collection").value = previous;
-      await loadItems();
+      await loadItems(false);
     } catch (error) { if (serial === state.refreshSerial) status("zotero-status", error.message, true); }
-    finally { if (serial === state.refreshSerial) $("zotero-refresh").disabled = false; }
+    finally { if (serial === state.refreshSerial) {
+      $("zotero-refresh").disabled = false; $("zotero-collection").disabled = !state.available;
+    } }
   }
 
-  async function loadItems() {
+  async function loadItems(clear = true) {
+    if (clear) clearCatalog();
     const serial = ++state.listSerial;
     $("zotero-item-count").textContent = "正在读取文献…";
     try {
@@ -113,8 +131,12 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
   }
 
   function renderItems() {
+    if (!state.items) return;
     const search = $("zotero-search").value.trim().toLocaleLowerCase();
     const matches = state.items.filter((item) => !search || `${item.title} ${item.doi || ""}`.toLocaleLowerCase().includes(search));
+    if (search && state.mode === "add" && state.selectedKey && !matches.some((item) => item.key === state.selectedKey)) {
+      clearDetail("请选择当前搜索结果中的文献。");
+    }
     $("zotero-item-count").textContent = search ? `${matches.length} / ${state.items.length} 篇` : `${state.items.length} 篇文献`;
     const root = $("zotero-items"); root.replaceChildren();
     if (!matches.length) { root.append(node("p", "field-help", search ? "没有匹配的文章。" : "这个分类中暂无文献。")); return; }
@@ -327,10 +349,12 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
 
   async function previewImport(itemKey, attachmentKey) {
     if (state.importBusy) return;
+    const serial = state.detailSerial;
     setImportBusy(true);
     status("zotero-status", "正在核对所选 PDF 与已有文章…");
     try {
       const preview = await api("/api/zotero/import-preview", { item_key: itemKey, attachment_key: attachmentKey });
+      if (serial !== state.detailSerial || $("view-zotero").hidden) return;
       state.preview = preview;
       $("zotero-import-title").value = preview.title || "";
       $("zotero-import-doi").value = preview.doi || "";
@@ -343,7 +367,7 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
       $("zotero-import-confirm").textContent = preview.existing_article_id ? "确认关联现有文章" : "确认加入阅读助手";
       status("zotero-import-status", ""); status("zotero-status", "PDF 已完成本机预览，请核对后确认。");
       if (!$("zotero-import-dialog").open) $("zotero-import-dialog").showModal();
-    } catch (error) { status("zotero-status", error.message, true); }
+    } catch (error) { if (serial === state.detailSerial) status("zotero-status", error.message, true); }
     finally { setImportBusy(false); }
   }
 
@@ -373,6 +397,7 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
 
   async function previewGuide(articleId) {
     const serial = ++state.guideSerial;
+    state.guide = null;
     $("zotero-guide-save").disabled = true;
     status("zotero-guide-status", "正在准备已有导读的笔记预览…");
     $("zotero-guide-preview").removeAttribute("srcdoc");
@@ -447,7 +472,7 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
   }
 
   $("zotero-refresh").addEventListener("click", () => state.mode === "article" ? showArticle() : refresh());
-  $("zotero-collection").addEventListener("change", loadItems);
+  $("zotero-collection").addEventListener("change", () => loadItems());
   $("zotero-search").addEventListener("input", renderItems);
   $("zotero-import-close").addEventListener("click", () => $("zotero-import-dialog").close());
   $("zotero-import-dialog").addEventListener("cancel", (event) => { if (state.importBusy) event.preventDefault(); });

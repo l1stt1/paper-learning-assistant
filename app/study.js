@@ -75,11 +75,14 @@ export function createStudyManager({ api, getArticleId, getLibrary, getScope, ge
     const count = state.selected.size;
     const crossEnabled = $("study-cross-enable").checked;
     const crossValid = !crossEnabled || state.cross.size >= 2 && state.cross.size <= 5;
+    const needsModel = $("study-regenerate").checked || list(state.preview?.articles).some(
+      (entry) => (state.selected.has(entry.article_id) || (crossEnabled && state.cross.has(entry.article_id))) && hasMissing(entry)
+    );
     $("study-selection-count").textContent = `整理单篇材料：${count} 篇${crossEnabled ? ` · 跨文范围：${state.cross.size} 篇` : ""}`;
     $("study-cross-choices").hidden = !crossEnabled;
-    $("study-start").disabled = state.busy || !state.preview || !state.aiAvailable || runningJobs().length > 0 || !(count || crossEnabled && state.cross.size) || !crossValid;
+    $("study-start").disabled = state.busy || !state.preview || (!state.aiAvailable && needsModel) || runningJobs().length > 0 || !(count || crossEnabled && state.cross.size) || !crossValid;
     $("study-start").textContent = $("study-regenerate").checked ? "重新整理所选学习内容" : "开始整理缺失内容";
-    $("study-start-note").textContent = runningJobs().length ? "已有整理任务正在运行；可先查看进度，完成或停止后再开始新的整理。" : !state.aiAvailable ? "当前智能整理不可用；仍可查看已有学习材料。" : crossEnabled && !crossValid ? "请为文章关系与跨文总结明确选择 2–5 篇文章。" : $("study-regenerate").checked ? "将重整所选文章的已有学习内容；原章节/概念身份及个人学习记录保留。" : "成功模块保留，已有完整内容自动复用；新内容作为 AI 整理稿加载。";
+    $("study-start-note").textContent = runningJobs().length ? "已有整理任务正在运行；可先查看进度，完成或停止后再开始新的整理。" : !state.aiAvailable ? (needsModel ? "当前模型服务不可用，请在模型设置中检查。" : "仅可复用已有结果。跨文结果将按当前选文和材料核对。") : crossEnabled && !crossValid ? "请为文章关系与跨文总结明确选择 2–5 篇文章。" : $("study-regenerate").checked ? "将重整所选文章的已有学习内容；原章节/概念身份及个人学习记录保留。" : "成功模块保留，已有完整内容自动复用；新内容作为 AI 整理稿加载。";
   }
 
   function renderPreview() {

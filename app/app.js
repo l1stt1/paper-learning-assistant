@@ -12,7 +12,7 @@ import { createModelSettingsManager } from "/model-settings.js";
   const model = {
     library: null, article: null, content: {}, state: {}, articleId: "", view: "guide",
     page: 1, activeQuestionId: "", parentId: "", conceptId: "", zoteroSource: null,
-    pollTimer: null, toastTimer: null, switchSerial: 0, pageSerial: 0, submitting: false,
+    pollTimer: null, toastTimer: null, switchSerial: 0, pageSerial: 0, questionRevision: 0, submitting: false,
     lastSelection: "", selectedSection: "", pdfWidth: 0, resizeTimer: null,
     annotations: [], legacyRecords: null, legacyError: "",
   };
@@ -122,7 +122,7 @@ import { createModelSettingsManager } from "/model-settings.js";
     $("include-image").checked = Boolean(draft.includeImage);
     $("capture-concept").checked = Boolean(draft.captureConcept);
     $("concept-term").value = string(draft.term).slice(0, 150);
-    model.parentId = string(draft.parentId);
+    model.parentId = currentQuestions().some((q) => q.id === draft.parentId) ? draft.parentId : "";
     model.conceptId = string(draft.conceptId);
     updateComposerContext();
   }
@@ -594,6 +594,11 @@ import { createModelSettingsManager } from "/model-settings.js";
     const selected = selectionText() || model.lastSelection;
     if (!selected) { toast("请先在 PDF 原文中选中一个术语或句段。"); return false; }
     if (asConcept && selected.length > 150) { toast("这段选文超过 150 字，请作为句段提问，或只选一个术语。", true); return false; }
+    if (asConcept && ($("question-input").value.trim() || model.parentId)) {
+      toast("提问框已有草稿或追问。请先保存、清空问题或取消追问，再解释选中的术语。");
+      focusComposer();
+      return false;
+    }
     $("quote-input").value = selected;
     $("question-page").value = model.page;
     $("question-scope").value = "page";
@@ -638,6 +643,7 @@ import { createModelSettingsManager } from "/model-settings.js";
 
   function mergeQuestion(question) {
     if (!question?.id) return;
+    model.questionRevision++;
     model.state.questions = [question, ...currentQuestions().filter((item) => item.id !== question.id)];
   }
 
@@ -675,8 +681,8 @@ import { createModelSettingsManager } from "/model-settings.js";
         $("selection-action").hidden = true;
       }
       updateComposerContext(); saveDraft(); renderQuestions(); renderActiveAnswer();
-      toast(generate ? "问题已保存，正在解释。你可以继续阅读。" : "问题已保存在这篇文章的阅读记录中。");
-      if (captureConcept) await refreshArticleData();
+      toast(payload.question.error || (payload.question.status === "running" ? "问题已保存，正在解释。" : "问题已保存在这篇文章的阅读记录中。"), Boolean(payload.question.error));
+      if (payload.question.concept_id) await refreshArticleData();
       schedulePoll();
     } catch (error) { toast(error.message, true); }
     finally { model.submitting = false; $("save-question").disabled = false; $("explain-question").disabled = !model.library.ai_available; $("article-select").disabled = false; }
@@ -688,9 +694,10 @@ import { createModelSettingsManager } from "/model-settings.js";
     const id = model.articleId;
     model.pollTimer = setTimeout(async () => {
       try {
+        const revision = model.questionRevision;
         const previousRunning = new Set(currentQuestions().filter((item) => item.status === "running").map((item) => item.id));
         const payload = await api(`/api/questions?${query({ id })}`);
-        if (id !== model.articleId) return;
+        if (id !== model.articleId || revision !== model.questionRevision) return;
         model.state.questions = array(payload.questions);
         const finished = currentQuestions().filter((item) => previousRunning.has(item.id) && item.status !== "running");
         renderQuestions(); renderActiveAnswer();
@@ -710,7 +717,8 @@ import { createModelSettingsManager } from "/model-settings.js";
       const payload = await api("/api/retry", { article_id: id, question_id: question.id });
       if (id !== model.articleId) return;
       mergeQuestion(payload.question); model.activeQuestionId = payload.question.id;
-      renderQuestions(); renderActiveAnswer(); schedulePoll(); toast("正在继续解释这条已保存的问题。");
+      renderQuestions(); renderActiveAnswer(); schedulePoll();
+      toast(payload.question.error || "已开始解释这条问题。", Boolean(payload.question.error));
     } catch (error) { toast(error.message, true); }
   }
 
@@ -759,7 +767,21 @@ import { createModelSettingsManager } from "/model-settings.js";
     }
   }
 
-  function questionActions(target, question) {
+  async function deleteQuestion(question) {
+    if (!window.confirm(`删除「${question.question}」这条问答记录？此操作无法撤销。`)) return;
+    const id = model.articleId;
+    try {
+      await api("/api/question/delete", { article_id: id, question_id: question.id });
+      if (model.articleId !== id) return;
+      model.questionRevision++;
+      model.state.questions = currentQuestions().filter((item) => item.id !== question.id);
+      if (model.activeQuestionId === question.id) model.activeQuestionId = "";
+      if (model.parentId === question.id) { model.parentId = ""; updateComposerContext(); saveDraft(); }
+      renderQuestions(); renderActiveAnswer(); schedulePoll(); toast("已删除这条问答记录。");
+    } catch (error) { toast(error.message, true); }
+  }
+
+  function questionActions(target, question, parentIds) {
     const actions = el("div", "question-actions");
     if (question.status === "completed") actions.append(button("继续追问 ↗", "text-button", () => followUp(question)));
     if (["saved", "failed"].includes(question.status)) actions.append(button(question.status === "failed" ? "重新解释并保存" : "智能解释并保存", "button soft", () => retryQuestion(question)));
@@ -770,16 +792,20 @@ import { createModelSettingsManager } from "/model-settings.js";
     if (question.reading_page && (question.source_scope === "article" || question.zotero_source || question.reading_page !== question.page)) {
       actions.append(button(`回到提问时的阅读位置 · 第 ${question.reading_page} 页`, "text-button", () => openPage(question.reading_page)));
     }
-    target.append(actions);
+    const remove = button("删除记录", "text-button", () => deleteQuestion(question));
+    const hasFollowup = parentIds ? parentIds.has(question.id) : currentQuestions().some((item) => item.parent_id === question.id);
+    remove.disabled = question.status === "running" || hasFollowup;
+    if (remove.disabled) remove.title = hasFollowup ? "这条问答还有后续追问，请从最后一条追问开始删除" : "请在解释完成后删除";
+    actions.append(remove); target.append(actions);
   }
 
-  function renderQuestionContent(target, question) {
+  function renderQuestionContent(target, question, parentIds) {
     if (question.zotero_source) target.append(el("p", "zotero-answer-source", `来源：${sourceLabel(question.zotero_source)}（附件独立计页）`));
     if (question.status === "running") target.append(el("p", "question-message loading-pulse", "正在结合原文生成解释。问题已保存，可以继续阅读。"));
-    if (question.status === "saved") target.append(el("p", "question-message", "这个问题已保存，尚未调用智能解释。"));
+    if (question.status === "saved") target.append(el("p", "question-message", question.error || "这个问题已保存，尚未调用智能解释。"));
     if (question.status === "failed") target.append(el("p", "question-error", question.error || "解释没有完成，问题和选文仍然保留。"));
     if (question.answer) renderAnswer(target, question.answer);
-    questionActions(target, question);
+    questionActions(target, question, parentIds);
   }
 
   function renderQuestions() {
@@ -788,6 +814,7 @@ import { createModelSettingsManager } from "/model-settings.js";
     $("history-count").textContent = questions.length;
     const search = $("history-search").value.trim().toLocaleLowerCase();
     const matches = questions.filter((item) => !search || [item.question, item.quote, textValue(item.answer)].join(" ").toLocaleLowerCase().includes(search));
+    const parentIds = new Set(questions.map((item) => item.parent_id));
     $("question-summary").textContent = search ? `${matches.length} / ${questions.length} 条` : `${questions.length} 条记录`;
     if (!matches.length) { root.append(el("div", "empty-state", search ? "没有匹配的问题记录。" : "还没有学习问答。预制导读和概念不计作你的提问；保存第一个问题后，它会出现在这里。")); return; }
     matches.forEach((question) => {
@@ -799,7 +826,7 @@ import { createModelSettingsManager } from "/model-settings.js";
       card.append(meta, el("h3", "", question.question));
       if (question.parent_id) card.append(el("p", "muted", "这条记录延续了此前的问答。"));
       if (question.quote) card.append(el("blockquote", "", question.quote));
-      renderQuestionContent(card, question); root.append(card);
+      renderQuestionContent(card, question, parentIds); root.append(card);
     });
   }
 

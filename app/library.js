@@ -352,7 +352,22 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
       card.append(type, pair, node("h3", "", relation.title || "文章之间的联系"));
       if (relation.explanation) card.append(node("p", "relation-explanation", relation.explanation));
       if (relation.boundary || relation.origin === "personal") card.append(node("p", "relation-boundary", relation.boundary || "这是一条个人联想，尚未由原文验证。"));
-      renderCitations(card, relation.evidence); root.append(card);
+      renderCitations(card, relation.evidence);
+      if (relation.origin === "personal") {
+        const remove = action("删除个人联想", "text-button", async () => {
+          if (!window.confirm(`删除个人联想「${relation.title}」？此操作无法撤销。`)) return;
+          remove.disabled = true;
+          try {
+            await api("/api/relation/delete", { relation_id: relation.id });
+            state.relations = state.relations.filter((row) => row.id !== relation.id);
+            renderNetwork();
+            await loadNetwork(true);
+          } catch (error) { toast(error.message, true); }
+          finally { remove.disabled = false; }
+        });
+        card.append(remove);
+      }
+      root.append(card);
     });
   }
 
@@ -426,7 +441,10 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
       const card = node("article", "comparison-record");
       const meta = node("div", "comparison-record-meta");
       meta.append(node("span", `comparison-record-status ${record.status || "saved"}`, comparisonStatuses[record.status] || "状态待核对"));
-      if (record.created_at) meta.append(node("span", "muted", text(record.created_at).replace("T", " ").slice(0, 19)));
+      if (record.created_at) {
+        const date = new Date(record.created_at);
+        meta.append(node("span", "muted", Number.isNaN(date.getTime()) ? text(record.created_at) : date.toLocaleString("zh-CN", { hour12: false })));
+      }
       if (record.topic_name) meta.append(node("span", "pill", `创建时主题：${record.topic_name}`));
       if (record.origin === "study") meta.append(node("span", "pill", "学习内容整理 · AI 总结"));
       else meta.append(node("span", "pill", "个人比较问题"));

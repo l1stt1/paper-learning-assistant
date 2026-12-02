@@ -122,6 +122,31 @@ class LearningTests(unittest.TestCase):
         rows, _ = article_evidence(["Body text."] * 20, {}, "这篇文章的主要发现是什么？")
         self.assertIn(20, [r["pdf_page"] for r in rows])
 
+    def test_delete_question_keeps_followup_source_and_blocks_active_worker(self):
+        parent = self.lib.capture({"article_id": self.aid, "question": "parent question"})
+        child = self.lib.capture({"article_id": self.aid, "question": "follow-up", "parent_id": parent["id"]})
+        with self.assertRaisesRegex(ValueError, "后续追问"):
+            self.lib.delete_question(self.aid, parent["id"])
+        self.lib.active_ai = ("question", self.aid, child["id"])
+        try:
+            with self.assertRaisesRegex(ValueError, "正在生成"):
+                self.lib.delete_question(self.aid, child["id"])
+        finally:
+            self.lib.active_ai = None
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            self.lib.delete_question("second-test-article", child["id"])
+        self.assertEqual(self.lib.question(self.aid, child["id"])["parent_id"], parent["id"])
+        self.lib.delete_question(self.aid, child["id"])
+        self.lib.delete_question(self.aid, parent["id"])
+        self.assertNotIn(parent["id"], {q["id"] for q in self.lib.state(self.aid)["questions"]})
+
+    def test_export_partial_guide_concept(self):
+        aid = "second-test-article"
+        self.lib.update_state({"article_id": aid, "action": "concept", "concept_id": "example-concept-0", "status": "learning"})
+        exported = self.lib.export(aid)
+        self.assertIn("Example term 0", exported)
+        self.assertNotIn("原文：https://doi.org/\n", exported)
+
     def test_06_http_security_and_source_render(self):
         health = json.loads(urllib.request.urlopen(self.url + "/health").read())
         self.assertEqual(health["root"], str(self.test_root.resolve()))
