@@ -298,6 +298,8 @@ export function createZoteroManager({ api, getArticleId, refreshLibrary, openArt
       input.addEventListener("change", () => { const requested = physicalPage(input.value); if (requested && requested <= total) openAttachment(attachment, requested); else input.value = String(page); });
       const next = action("下一页", "text-button", () => openAttachment(attachment, page + 1)); next.disabled = true;
       controls.append(previous, input, next);
+      const pageLink = nativeLink(data?.open_url || `${attachment.open_url}?${query({ page })}`, `在 Zotero 中打开第 ${page} 页 ↗`);
+      if (pageLink) controls.append(pageLink);
       if (articleId && state.mode === "article") controls.append(action("以本页作为提问来源", "text-button", () => takeSource({ articleId, source: { attachment_key: attachment.key, attachment_title: attachmentName(attachment), page }, quote: "", comment: "" })));
       const message = node("p", "field-help", "正在渲染附件 PDF…");
       const host = node("div", "pdf-scroll zotero-pdf-preview");
