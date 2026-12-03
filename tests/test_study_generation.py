@@ -86,6 +86,26 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             generation.validate_checks(checks, items, {1: self.text, 2: self.text})
 
+    def test_item_owns_its_evidence_and_preserves_extra_navigation_pages(self):
+        pages = [{"primary": True, "page": 2, "text": self.text}, {"primary": True, "page": 3, "text": "3"}]
+        displayed, lookup = generation.indexed_pages(pages)
+        self.assertEqual(displayed[1]["passages"], {})
+        self.assertEqual(displayed[1]["unindexed_text"], ["3"])
+        concept = {"id": "blue-circle", "source_ids": list(displayed[0]["passages"]), "additional_pages": [2, 1]}
+        result = generation.decode_module({"concepts": [concept]}, "concepts", lookup)
+        self.assertEqual(result["evidence_checks"], [{"id": "blue-circle", "page": 2, "quote": self.text}])
+        self.assertEqual(concept["pages"], [2, 1])
+
+    def test_wrong_article_or_material_cannot_supply_a_passage(self):
+        pages = [{"material_id": "reading", "article_id": "a", "page": 1, "text": self.text},
+                 {"material_id": "supplement", "article_id": "b", "page": 1, "text": self.text}]
+        _, lookup = generation.indexed_pages(pages)
+        with self.assertRaisesRegex(ValueError, "其他材料"):
+            generation.decode_reading({"pages": [{"material_id": "reading", "page": 1, "source_ids": ["2.1"]}]}, lookup)
+        decoded = generation.decode_cross({"source_ids": ["1.1"]}, "summary", lookup)
+        with self.assertRaisesRegex(ValueError, "所有指定文章"):
+            generation.validate_refs(decoded["citations"], ["a", "b"], {("a", 1): self.text, ("b", 1): self.text})
+
     def test_cross_citations_cannot_escape_selected_articles(self):
         refs = [{"article_id": "paper-a", "page": 1, "quote": self.text}]
         sources = {("paper-a", 1): self.text, ("paper-b", 1): self.text}
@@ -119,6 +139,42 @@ class GenerationTests(unittest.TestCase):
         _, revised_text, changed = generation.cross_inputs(lib, ["paper-a", "paper-b"])
         self.assertNotEqual(identity, changed)
         self.assertIn("Revised evidence", revised_text["paper-a", 1])
+
+    def test_old_guide_can_use_remaining_linked_pages(self):
+        lib = self.cross_library()
+        content = lib.content["paper-a"]
+        del content["sections"][0]["pages"]
+        content["comparison"]["definition"].pop("pages")
+        content["comparison"]["description"] = "Legacy note"
+        _, sources, _ = generation.cross_inputs(lib, ["paper-a", "paper-b"])
+        self.assertIn(("paper-a", 1), sources)
+        for row in content["comparison"].values():
+            if isinstance(row, dict):
+                row.pop("pages", None)
+        published = []
+        with self.assertRaisesRegex(ValueError, "paper-a.*缺少来源页码"):
+            generation.generate_cross(lib, ["paper-a", "paper-b"], self.run / "sparse", lambda *args: None,
+                                      lambda module, value: published.append(value), lambda: False)
+        self.assertEqual(published, [{"relations": []}])
+
+    def test_paper_without_citable_text_does_not_block_other_relations(self):
+        lib = self.cross_library()
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((72, 72), "3")
+            (self.run / "paper-c.pdf").write_bytes(pdf.tobytes())
+        lib.articles["paper-c"] = {"title": "third paper", "pdf": "paper-c.pdf", "pages": 1}
+        lib.content["paper-c"] = copy.deepcopy(lib.content["paper-b"])
+        refs = [{"article_id": aid, "page": 1, "quote": self.text} for aid in ("paper-a", "paper-b")]
+        result = {"relations": [{"source": "paper-a", "target": "paper-b", "type": "method", "title": "Shared method",
+                                 "explanation": "Same protocol", "boundary": "", "evidence": refs}]}
+        published = []
+        with patch("study_generation.model_json", return_value=result) as call, self.assertRaisesRegex(ValueError, "third paper"):
+            generation.generate_cross(lib, list(lib.articles), self.run / "partially-citable", lambda *args: None,
+                                      lambda module, value: published.append(value), lambda: False)
+        self.assertEqual(published, [result])
+        self.assertEqual(call.call_count, 1)
+        opts = call.call_args.kwargs["response_schema"]["properties"]["relations"]["items"]["properties"]
+        self.assertEqual(opts["source"]["enum"], ["paper-a", "paper-b"])
 
     def test_cross_generator_only_calls_missing_module_and_rejects_input_race(self):
         lib = self.cross_library()

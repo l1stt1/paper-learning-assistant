@@ -6,9 +6,9 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
   const text = (value) => value == null ? "" : String(value);
   const state = {
     visible: false, selected: new Set(), relations: [], comparisons: [],
-    preview: null, previewUrl: "", importBusy: false, compareSerial: 0, compareBusy: false,
+    preview: null, previewUrl: "", importBusy: false, compareSerial: 0,
     networkSerial: 0, networkKey: "", assetSerial: 0, pollTimer: null,
-    comparisonSaving: false, relationSaving: false,
+    comparisonSaving: false, relationSaving: false, pendingComparisons: new Set(),
   };
   const relationTypes = { complement: "补充视角", method: "方法关联", definition: "定义差异", hypothesis: "待验证联想" };
   const comparisonStatuses = { saved: "已保存", running: "正在比较", completed: "已生成 · 需核对", failed: "生成未完成" };
@@ -117,14 +117,22 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
   function updateScope() {
     const count = selectedIds().length;
     $("comparison-selection-status").textContent = `已选择 ${count} 篇；逐项对照和跨文总结使用同一组文章。`;
-    $("build-compare").disabled = state.compareBusy || count < 2;
+    $("build-compare").disabled = count < 2;
     $("comparison-save").disabled = state.comparisonSaving || count < 2;
     $("comparison-generate").disabled = state.comparisonSaving || count < 2 || !aiAvailable();
     $("comparison-generate").title = aiAvailable() ? "仅在点击后发送所选文章的原文节选与导读" : "智能比较暂不可用；仍可逐项对照或保存比较问题";
   }
 
-  function scopeChanged() {
+  function setTableExpanded(expanded) {
     state.compareSerial += 1;
+    $("comparison-table").hidden = !expanded;
+    $("build-compare").setAttribute("aria-expanded", String(expanded));
+    $("build-compare").textContent = expanded ? "收起逐项对照" : "查看逐项对照";
+    status("compare-status", "");
+  }
+
+  function scopeChanged() {
+    setTableExpanded(false);
     $("comparison-table").replaceChildren();
     status("compare-status", "选择已更新，点击“查看逐项对照”读取这组文章的资料。");
     updateScope(); updateNetworkScope();
@@ -158,7 +166,9 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
 
   function syncLibrary() {
     const available = new Set(scopedArticles().map((item) => item.id));
+    const previousCount = state.selected.size;
     state.selected = new Set([...state.selected].filter((id) => available.has(id)));
+    if (state.selected.size !== previousCount) scopeChanged();
     renderChoices(); updateNetworkScope();
     ["source", "target"].forEach((side) => {
       const select = $("relation-" + side), previous = select.value;
@@ -278,18 +288,28 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
     return ids;
   }
 
-  async function buildComparison() {
+  async function loadComparisonTable() {
     const ids = requireSelection();
-    if (!ids || state.compareBusy) return;
+    if (!ids) return;
     const serial = ++state.compareSerial;
-    state.compareBusy = true; updateScope(); status("compare-status", "正在读取这些文章的对照资料…");
+    status("compare-status", "正在读取这些文章的对照资料…");
     try {
       const payload = await api("/api/compare", { article_ids: ids });
       if (serial !== state.compareSerial) return;
       renderComparisonTable(list(payload.articles));
       status("compare-status", `已显示 ${list(payload.articles).length} 篇文章的整理资料；未调用 AI。`);
-    } catch (error) { if (serial === state.compareSerial) status("compare-status", error.message, true); }
-    finally { state.compareBusy = false; updateScope(); }
+    } catch (error) {
+      if (serial !== state.compareSerial) return;
+      $("comparison-table").replaceChildren();
+      setTableExpanded(false);
+      status("compare-status", error.message, true);
+    }
+  }
+
+  function toggleComparisonTable() {
+    const table = $("comparison-table");
+    setTableExpanded(table.hidden);
+    if (!table.hidden && !table.hasChildNodes()) return loadComparisonTable();
   }
 
   function renderComparisonTable(values) {
@@ -332,7 +352,22 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
       card.append(type, pair, node("h3", "", relation.title || "文章之间的联系"));
       if (relation.explanation) card.append(node("p", "relation-explanation", relation.explanation));
       if (relation.boundary || relation.origin === "personal") card.append(node("p", "relation-boundary", relation.boundary || "这是一条个人联想，尚未由原文验证。"));
-      renderCitations(card, relation.evidence); root.append(card);
+      renderCitations(card, relation.evidence);
+      if (relation.origin === "personal") {
+        const remove = action("删除个人联想", "text-button", async () => {
+          if (!window.confirm(`删除个人联想「${relation.title}」？此操作无法撤销。`)) return;
+          remove.disabled = true;
+          try {
+            await api("/api/relation/delete", { relation_id: relation.id });
+            state.relations = state.relations.filter((row) => row.id !== relation.id);
+            renderNetwork();
+            await loadNetwork(true);
+          } catch (error) { toast(error.message, true); }
+          finally { remove.disabled = false; }
+        });
+        card.append(remove);
+      }
+      root.append(card);
     });
   }
 
@@ -378,10 +413,24 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
     finally { state.comparisonSaving = false; updateScope(); }
   }
 
-  async function retryComparison(record, button) {
-    button.disabled = true;
-    try { await api("/api/comparison/retry", { comparison_id: record.id }); await loadNetwork(true); }
-    catch (error) { toast(error.message, true); button.disabled = !aiAvailable(); }
+  async function changeComparison(record, remove) {
+    if (state.pendingComparisons.has(record.id)) return;
+    if (remove && !window.confirm(`删除「${record.question}」这条记录？此操作无法撤销。`)) return;
+    state.pendingComparisons.add(record.id);
+    renderComparisonHistory();
+    try {
+      await api(remove ? "/api/comparison/delete" : "/api/comparison/retry", { comparison_id: record.id });
+      if (remove) {
+        state.comparisons = state.comparisons.filter((item) => item.id !== record.id);
+        renderComparisonHistory();
+        toast("已删除这条记录。");
+      }
+      await loadNetwork(true);
+    } catch (error) { toast(error.message, true); }
+    finally {
+      state.pendingComparisons.delete(record.id);
+      renderComparisonHistory();
+    }
   }
 
   function renderComparisonHistory() {
@@ -392,7 +441,10 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
       const card = node("article", "comparison-record");
       const meta = node("div", "comparison-record-meta");
       meta.append(node("span", `comparison-record-status ${record.status || "saved"}`, comparisonStatuses[record.status] || "状态待核对"));
-      if (record.created_at) meta.append(node("span", "muted", text(record.created_at).replace("T", " ").slice(0, 19)));
+      if (record.created_at) {
+        const date = new Date(record.created_at);
+        meta.append(node("span", "muted", Number.isNaN(date.getTime()) ? text(record.created_at) : date.toLocaleString("zh-CN", { hour12: false })));
+      }
       if (record.topic_name) meta.append(node("span", "pill", `创建时主题：${record.topic_name}`));
       if (record.origin === "study") meta.append(node("span", "pill", "学习内容整理 · AI 总结"));
       else meta.append(node("span", "pill", "个人比较问题"));
@@ -409,10 +461,16 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
         });
         renderCitations(card, record.answer.citations);
       }
+      const actions = node("div", "question-actions");
+      const pending = state.pendingComparisons.has(record.id);
       if (record.origin !== "study" && ["saved", "failed"].includes(record.status)) {
-        const retry = action(record.status === "failed" ? "重新智能比较" : "智能比较这条问题", "button soft", () => retryComparison(record, retry));
-        retry.disabled = !aiAvailable(); card.append(retry);
+        const retry = action(record.status === "failed" ? "重新智能比较" : "智能比较这条问题", "button soft", () => changeComparison(record, false));
+        retry.disabled = !aiAvailable() || pending; actions.append(retry);
       }
+      const remove = action("删除记录", "text-button", () => changeComparison(record, true));
+      remove.disabled = record.status === "running" || Boolean(record.deletion_blocked) || pending;
+      if (record.status === "running" || record.deletion_blocked) remove.title = "请在整理完成后删除";
+      actions.append(remove); card.append(actions);
       root.append(card);
     });
   }
@@ -443,7 +501,7 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
   $("import-preview-form").addEventListener("submit", previewImport);
   $("import-commit-form").addEventListener("submit", commitImport);
   $("import-file").addEventListener("change", () => { state.preview = null; $("import-commit-form").hidden = true; status("import-status", ""); });
-  $("build-compare").addEventListener("click", buildComparison);
+  $("build-compare").addEventListener("click", toggleComparisonTable);
   $("relation-form").addEventListener("submit", saveRelation);
   ["source", "target"].forEach((side) => $("relation-" + side).addEventListener("change", () => updateRelationPages(side, true)));
   $("relations-refresh").addEventListener("click", () => loadNetwork());
@@ -455,7 +513,12 @@ export function createLibraryManager({ api, getLibrary, getArticleId, getPage, g
     hide() { state.visible = false; clearTimeout(state.pollTimer); },
     syncLibrary,
     selectedIds,
-    async refreshGenerated() { if (state.visible) { await loadNetwork(); if ($("comparison-table").childNodes.length && selectedIds().length >= 2) await buildComparison(); } },
+    async refreshGenerated() {
+      const table = $("comparison-table");
+      table.replaceChildren();
+      if (!state.visible) { setTableExpanded(false); return; }
+      await Promise.all([loadNetwork(), table.hidden ? null : loadComparisonTable()]);
+    },
     syncScope(resetSelection = false) {
       if (resetSelection) { state.selected.clear(); $("network-scope").value = currentTopicId() ? "topic" : "all"; scopeChanged(); }
       syncLibrary();

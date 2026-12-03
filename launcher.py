@@ -432,9 +432,22 @@ class LauncherWindow:
 
     def switch_profile(self, target):
         def switch():
-            self.controller.stop()
-            self.controller = ServiceController(target, self.controller.preferred_port)
-            return self.controller.start()
+            previous = self.controller
+            was_running = previous.find_running()
+            if was_running:
+                previous.stop()
+            candidate = ServiceController(target, previous.preferred_port, previous.app_root)
+            try:
+                info = candidate.start()
+            except Exception as error:
+                if was_running:
+                    try:
+                        previous.start()
+                    except Exception as restart_error:
+                        raise LauncherError(f"新资料库未能打开：{error}\n原资料库恢复运行失败：{restart_error}") from error
+                raise
+            self.controller = candidate
+            return info
         self.action("正在打开资料库", switch)
 
     def choose_profile(self):

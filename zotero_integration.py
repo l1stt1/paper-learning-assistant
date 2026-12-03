@@ -299,7 +299,7 @@ class ZoteroFeatures:
             raise ZoteroError("请选择文献条目")
         item = self.zotero_item_summary(data, api.server_id)
         attachments, notes, annotations, available_paths = [], [], [], {}
-        for record in api.get(f"items/{key}/children"):
+        for record in api.get_all(f"items/{key}/children"):
             child = record["data"]
             if child.get("deleted"):
                 continue
@@ -320,7 +320,7 @@ class ZoteroFeatures:
                                     "content_type": child.get("contentType", ""), "is_pdf": is_pdf, "available": available,
                                     "url": "/api/zotero/file?" + urlencode({"item": key, "attachment": attachment_key}),
                                     "open_url": f"zotero://open-pdf/library/items/{attachment_key}" if is_pdf else f"zotero://select/library/items/{attachment_key}"})
-                for row in api.get(f"items/{attachment_key}/children") if is_pdf else []:
+                for row in api.get_all(f"items/{attachment_key}/children") if is_pdf else []:
                     annotation = row["data"]
                     if annotation["itemType"] != "annotation" or annotation.get("deleted"):
                         continue
@@ -350,7 +350,7 @@ class ZoteroFeatures:
         doi = clean_doi(article.get("doi", ""))
         candidates = []
         if doi:
-            for row in api.get("items/top"):
+            for row in api.get_all("items/top?itemType=-note&itemType=-attachment&itemType=-annotation"):
                 data = row["data"]
                 try:
                     if data["itemType"] not in {"note", "attachment", "annotation"} and clean_doi(data.get("DOI", "")) == doi:
@@ -580,7 +580,7 @@ class ZoteroFeatures:
                     self.save_zotero_links()
                 record = exports[digest]
             note = {"key": record["key"], "version": 0, "itemType": "note", "parentItem": link["item_key"], "note": preview["note_html"], "tags": [{"tag": "阅读助手导读", "type": 0}], "relations": {}}
-            children = {row["key"]: row["data"] for row in api.get(f"items/{link['item_key']}/children")}
+            children = {row["key"]: row["data"] for row in api.get_all(f"items/{link['item_key']}/children")}
             existing = children.get(note["key"])
             if existing is not None:
                 if existing.get("itemType") != "note" or existing.get("note") != note["note"]:

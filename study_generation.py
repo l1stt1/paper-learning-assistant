@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import fitz
+from library_features import citation_passages
 from study_features import module_complete as complete
 
 
@@ -50,6 +51,86 @@ RELATION = obj(source=S, target=S, type={"type": "string", "enum": ["complement"
                title=S, explanation=S, boundary=S, evidence=arr(REF))
 RELATION_SCHEMA = obj(relations=arr(RELATION))
 SUMMARY_SCHEMA = obj(**{k: S for k in ("summary", "agreements", "differences", "boundaries", "hypotheses")}, citations=arr(REF))
+
+
+def with_sources(schema, excluding=()):
+    fields = {k: v for k, v in schema["properties"].items() if k not in excluding}
+    return obj(**fields, source_ids=STRINGS)
+
+
+def study_item(schema):
+    fields = {k: v for k, v in schema["properties"].items() if k != "pages"}
+    return obj(**fields, source_ids=STRINGS, additional_pages=PAGES)
+
+
+READ_RESPONSE = obj(pages=arr(with_sources(PAGE_NOTE, ("quotes",))))
+MODULE_RESPONSES = {
+    "guide": obj(overview=OVERVIEW, sections=arr(study_item(SECTION))),
+    "concepts": obj(concepts=arr(study_item(CONCEPT))),
+    "comparison": obj(comparison=obj(**{key: study_item(obj(text=S)) for key in COMPARISON_KEYS})),
+}
+SUMMARY_RESPONSE = with_sources(SUMMARY_SCHEMA, ("citations",))
+
+
+def indexed_pages(pages):
+    """Expose the original page text once, in numbered contiguous passages."""
+    output, lookup = [], {}
+    for n, page in enumerate(pages, 1):
+        passages, short_text = {}, []
+        for i, quote in enumerate(citation_passages(page["text"]), 1):
+            ref = f"{n}.{i}"
+            if len(normalized(quote)) >= 15:
+                passages[ref] = quote
+                lookup[ref] = (page, quote)
+            elif quote:
+                short_text.append(quote)
+        shown = {**{k: v for k, v in page.items() if k != "text"}, "passages": passages}
+        if short_text:
+            shown["unindexed_text"] = short_text
+        output.append(shown)
+    return output, lookup
+
+
+def resolve_sources(item, lookup):
+    refs = item.pop("source_ids")
+    if any(ref not in lookup for ref in refs):
+        raise ValueError("所选依据未对应本次提供的可引用原文片段")
+    return [lookup[ref] for ref in dict.fromkeys(refs)]
+
+
+def decode_reading(value, lookup):
+    for note in value["pages"]:
+        refs = resolve_sources(note, lookup)
+        if any((page["material_id"], page["page"]) != (note["material_id"], note["page"]) for page, _ in refs):
+            raise ValueError("逐页阅读选取了其他材料或页码的片段")
+        note["quotes"] = [quote for _, quote in refs]
+    return value
+
+
+def decode_module(value, module, lookup):
+    checks = []
+    if module == "comparison":
+        items = value["comparison"].items()
+    else:
+        items = ((row["id"], row) for row in value["sections" if module == "guide" else "concepts"])
+    for item_id, item in items:
+        cited_pages = []
+        for page, quote in resolve_sources(item, lookup):
+            if not page.get("primary"):
+                raise ValueError("条目来源应选自主阅读 PDF")
+            checks.append({"id": item_id, "page": page["page"], "quote": quote})
+            cited_pages.append(page["page"])
+        item["pages"] = list(dict.fromkeys([*cited_pages, *item.pop("additional_pages")]))
+    value["evidence_checks"] = checks
+    return value
+
+
+def decode_cross(value, module, lookup):
+    for row in value["relations"] if module == "relations" else [value]:
+        row["evidence" if module == "relations" else "citations"] = [
+            {"article_id": page["article_id"], "page": page["page"], "quote": quote}
+            for page, quote in resolve_sources(row, lookup)]
+    return value
 
 
 def now():
@@ -102,8 +183,21 @@ def validate_schema(value, schema, where="结果"):
         raise ValueError(where + "的值无效")
 
 
-def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validator):
+def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validator, *, response_schema=None, decode=None):
     """Each validated checkpoint can be republished without another model call."""
+    def checked_response(result):
+        # Older saved responses and all validated checkpoints use the published format.
+        try:
+            validate_schema(result, schema)
+        except ValueError:
+            if response_schema is None:
+                raise
+            validate_schema(result, response_schema)
+            result = decode(result)
+            validate_schema(result, schema)
+        validator(result)
+        return result
+
     checkpoint = run_dir / (name + ".json")
     if checkpoint.is_file():
         result = read(checkpoint)
@@ -114,9 +208,7 @@ def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validato
     # A genuinely invalid response is not a checkpoint and may be regenerated.
     for prior in sorted((run_dir / "calls").glob(name + "-*/response.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            result = read(prior)
-            validate_schema(result, schema)
-            validator(result)
+            result = checked_response(read(prior))
         except (ValueError, KeyError, TypeError):
             continue
         save(checkpoint, result)
@@ -132,10 +224,9 @@ def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validato
         call_dir.mkdir(parents=True, exist_ok=False)
         with lib.lock:
             lib.active_ai = ("study", str(run_dir))
-        result = lib.model_backend.generate(schema, prompt, images, call_dir, output_file="response.json",
+        result = lib.model_backend.generate(response_schema or schema, prompt, images, call_dir, output_file="response.json",
                                             schema_file="schema.json", timeout=900, kind="study")
-        validate_schema(result, schema)
-        validator(result)
+        result = checked_response(result)
         save(checkpoint, result)
         return result
     except subprocess.TimeoutExpired as exc:
@@ -153,7 +244,7 @@ BASE_PROMPT = (
     "完整阅读所给原文与图表；未知内容如实说未提供，不把引用文献或未来版本的结论混入本文。"
     "用自然准确的科研中文，保留必要英文术语。按论文的实际设计区分研究目标、观察结果、验证证据和推断。"
     "ID只用于结构字段；读者正文中使用自然概念名称，不输出concept id、下划线字段名或内部流程标识。"
-    "来源quote必须是指定页的连续原文短摘录，至少15字符；不得翻译、改写或用省略号拼接。"
+    "source_ids只填写支持当前条目的原文片段编号（passages的键）；程序会从对应页取出引文。"
     "页码是PDF物理页码，从1开始。涉及已有内容时保留所有原section/concept ID，不使用custom-前缀。\n"
 )
 
@@ -205,6 +296,7 @@ def read_materials(lib, aid, materials, pages, run_dir, report, should_stop):
     for offset in range(0, len(pages), 6):
         stopped(should_stop)
         batch = pages[offset:offset + 6]
+        shown_pages, lookup = indexed_pages(batch)
         name = "reading-%03d" % (offset // 6 + 1)
         report("sources", "running", "逐页阅读正文与图表：%s–%s / %s页" % (offset + 1, offset + len(batch), len(pages)))
         images = []
@@ -220,12 +312,13 @@ def read_materials(lib, aid, materials, pages, run_dir, report, should_stop):
             "这是整篇阅读的一个连续页批次，不是最终导读。附图顺序与pages完全一致。逐页记录："
             "role说明正文/方法/主图/参考文献/报告表等；question记录科学问题；approach记录设计；"
             "findings记录实际发现及重要数字的对象；figures必须实际看图写坐标、组别、对照、主要趋势（无图则写无图）；"
-            "methods记录关键设计；limits记录原文限制或不清处。每个text字段含正文的页面挑1–2个简短原文quote，必须逐字复制text字段。"
-            "若text字段为空或只是极短页码/页眉（例如扫描报告表），quotes用空列表；仍实际阅读页图并填写发现，不伪造可匹配的文本层摘录。"
+            "methods记录关键设计；limits记录原文限制或不清处。每个含正文的页面选本页1–2个原文片段填入source_ids。"
+            "若本页为空或只是极短页码/页眉（例如扫描报告表），source_ids用空列表；仍实际阅读页图并填写发现。"
             "参考文献或报告清单应如实标记，不把它们算作补充实验结果。不得遗漏页。\n"
-            + json.dumps({"article": {k: lib.articles[aid].get(k, "") for k in ("title", "doi", "source_note")}, "pages": batch}, ensure_ascii=False))
+            + json.dumps({"article": {k: lib.articles[aid].get(k, "") for k in ("title", "doi", "source_note")}, "pages": shown_pages}, ensure_ascii=False))
         result = model_json(lib, run_dir, name, READ_SCHEMA, prompt, images, should_stop,
-                            lambda result: validate_reading(result, batch))
+                            lambda result: validate_reading(result, batch), response_schema=READ_RESPONSE,
+                            decode=lambda value: decode_reading(value, lookup))
         notes.extend(result["pages"])
     return notes
 
@@ -301,6 +394,9 @@ def generate_article(lib, aid, materials, run_dir, report, publish, should_stop,
     page_text = {p["page"]: p["text"] for p in pages if p["primary"]}
     if len(page_text) != lib.articles[aid]["pages"]:
         raise ValueError("主阅读PDF页数与文章记录不一致")
+    shown_pages, lookup = indexed_pages(pages)
+    if not any(page.get("primary") for page, _ in lookup.values()):
+        raise ValueError("主阅读 PDF 缺少可用于来源核对的文字层。请先提供带可选文字的阅读版。")
     notes = read_materials(lib, aid, materials, pages, run_dir, report, should_stop)
     coverage = {
         "main_text": [m["label"] + "：PDF第1–%s页，全文文字及页图已用于AI整理" % m["pages"] for m in materials if m.get("primary")],
@@ -324,16 +420,17 @@ def generate_article(lib, aid, materials, run_dir, report, publish, should_stop,
             continue
         report(module, "running", {"guide": "编写科学问题与章节导读", "concepts": "整理概念与本文用法", "comparison": "整理研究路线与逐项对照资料"}[module])
         payload = {"article": {k: lib.articles[aid].get(k, "") for k in ("title", "doi", "source_note")},
-                   "source_pages": pages, "page_reading_notes": notes,
+                   "source_pages": shown_pages, "page_reading_notes": notes,
                    "existing": {k: content.get(k) for k in ("overview", "sections", "concepts", "comparison")},
                    "writing_rules": rules}
         prompt = BASE_PROMPT + instruction + (
-            "只依据给定全文与逐页图像阅读记录。所有pages字段只能引用primary=true的主阅读PDF；独立附件在文字中标明文件与页码。"
-            "每个章节/概念/对照项至少一个evidence_checks条目，id与条目ID一致（对照用question等字段名），"
-            "page必须在条目pages内，quote必须来自该主PDF页的原文。条目实际论断须对应这些原文；摘录不替代科学解释。"
+            "只依据给定全文与逐页图像阅读记录。章节、概念及对照条目的页码和片段仅来自primary=true的主阅读PDF；独立附件在文字中标明文件与页码。"
+            "每个章节、概念或对照项的source_ids至少选一个主阅读PDF的片段。片段对应页自动用于页面跳转，"
+            "additional_pages只填需要关联的其他主阅读PDF页码，可为空。条目实际论断须对应这些原文。"
             "新ID用简短英文语义词，旧ID全部保留。输出内容用普通文本，不含Markdown语法。\n" + json.dumps(payload, ensure_ascii=False))
         result = model_json(lib, run_dir, module, schema, prompt, [], should_stop,
-                            lambda value, module=module: validate_module(module, value, old, page_text))
+                            lambda value, module=module: validate_module(module, value, old, page_text),
+                            response_schema=MODULE_RESPONSES[module], decode=lambda value: decode_module(value, module, lookup))
         value = {k: v for k, v in result.items() if k != "evidence_checks"}
         publish(module, value)
         content.update(value)
@@ -362,10 +459,14 @@ def cross_inputs(lib, article_ids):
         if not complete(content, "guide") or not complete(content, "comparison"):
             raise ValueError("请先完成所选文章的基础学习内容，再整理关系与跨文总结")
         pages = set()
-        for section in content.get("sections", []):
-            pages.update(section["pages"])
-        for item in content.get("comparison", {}).values():
-            pages.update(item["pages"])
+        for entry in [*content.get("sections", []), *content.get("comparison", {}).values()]:
+            if not isinstance(entry, dict):
+                continue
+            linked = entry.get("pages")
+            if linked is not None:
+                if not isinstance(linked, list) or any(type(n) is not int for n in linked):
+                    raise ValueError(f"《{lib.articles[aid]['title']}》的导读或对照页码格式无效，请核对后再整理。")
+                pages.update(linked)
         data = (lib.root / lib.articles[aid]["pdf"]).read_bytes()
         pdf_digests[aid] = hashlib.sha256(data).hexdigest()
         sources = []
@@ -393,7 +494,6 @@ def generate_cross(lib, article_ids, run_dir, report, publish, should_stop, modu
     signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
     if expected_signature is not None and signature != expected_signature:
         raise ValueError("跨文输入在生成前已变化，请重新开始整理；已有结果保留")
-    material = json.dumps(articles, ensure_ascii=False, sort_keys=True)
     identity_path = run_dir / "inputs.json"
     if identity_path.is_file():
         prior = read(identity_path)
@@ -410,23 +510,47 @@ def generate_cross(lib, article_ids, run_dir, report, publish, should_stop, modu
 
     def check_relations(value):
         for relation in value["relations"]:
+            if not relation["title"].strip() or not relation["explanation"].strip():
+                raise ValueError("跨文关系缺少标题或解释")
             pair = [relation["source"], relation["target"]]
             if len(set(pair)) != 2 or not set(pair) <= set(article_ids):
                 raise ValueError("关系指向所选范围外的文章")
             validate_refs(relation["evidence"], pair, source_text)
 
+    def check_summary(value):
+        if not value["summary"].strip():
+            raise ValueError("跨文总结缺少正文")
+        validate_refs(value["citations"], article_ids, source_text)
+
+    pages, lookup = indexed_pages([p for article in articles for p in article["source_pages"]])
+    citable = {page["article_id"] for page, _ in lookup.values()}
+    for article in articles:
+        article["source_pages"] = [p for p in pages if p["article_id"] == article["article_id"]]
+    material = json.dumps(articles, ensure_ascii=False, sort_keys=True)
+    paper_id = {"type": "string", "enum": sorted(citable)}
+    relation_fields = dict(with_sources(RELATION, ("evidence",))["properties"], source=paper_id, target=paper_id)
+    relation_response = obj(relations=arr(obj(**relation_fields)))
     output = {}
     for module, schema, instruction, validator in (
         ("relations", RELATION_SCHEMA, "整理所选文章间有实质依据的方法联系、互补、定义差异或待验证假说；每条含双方原文摘录。不要强行建立所有文章两两关系。hypothesis明确标为推测，其他也不得把互补变成已联合验证。", check_relations),
-        ("summary", SUMMARY_SCHEMA, "形成完整跨文学习总结：summary共同问题和结论；agreements相通处；differences真实任务、设计与结果差异；boundaries不可比性及缺件；hypotheses后续待验证问题。每篇至少一条citation，关键论断在文字中标短名及PDF页码。", lambda value: validate_refs(value["citations"], article_ids, source_text)),
+        ("summary", SUMMARY_SCHEMA, "形成完整跨文学习总结：summary共同问题和结论；agreements相通处；differences真实任务、设计与结果差异；boundaries不可比性及缺件；hypotheses后续待验证问题。可选解释字段不适用时留空。source_ids至少为每篇选一个片段，关键论断在文字中标短名及PDF页码。", check_summary),
     ):
         if module not in modules:
             continue
         stopped(should_stop)
         report(module, "running", "整理文章关系" if module == "relations" else "整理共同问题与跨文总结")
+        if module == "relations" and len(citable) < 2:
+            publish(module, {"relations": []})
+            output[module] = []
+            report(module, "completed", "可核对原文的文章不足两篇，未生成文章关系")
+            continue
+        if module == "summary" and citable != set(article_ids):
+            missing = "、".join(lib.articles[aid]["title"] for aid in article_ids if aid not in citable)
+            raise ValueError(f"《{missing}》缺少来源页码或可引用文字，无法生成完整跨文总结。请核对主阅读 PDF 和导读页码。")
         result = model_json(lib, run_dir, module, schema,
                             BASE_PROMPT + instruction + "仅引用source_pages；学习内容是二级材料，不得拿其措辞伪作原文摘录。\n" + material,
-                            [], should_stop, validator)
+                            [], should_stop, validator, response_schema=relation_response if module == "relations" else SUMMARY_RESPONSE,
+                            decode=lambda value: decode_cross(value, module, lookup))
         publish(module, result if module == "relations" else {"summary": result})
         output[module] = result["relations"] if module == "relations" else result
         report(module, "completed", "已保存；来源定位检查通过，科学解释仍须阅读核对")

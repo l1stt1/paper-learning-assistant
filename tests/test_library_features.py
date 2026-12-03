@@ -39,6 +39,27 @@ class LibraryFeatureTests(unittest.TestCase):
         self.lib = Library(self.root)
         self.addCleanup(lambda: self.lib.close())
 
+    def test_selected_exports_and_personal_relation_removal_with_title_only(self):
+        manifest_path = self.root / "articles.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        del manifest["articles"][0]["short_title"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.lib.close()
+        self.lib = Library(self.root)
+        self.addCleanup(self.lib.close)
+        ids = ["paper-a", "paper-b"]
+        saved = self.lib.add_relation({"source": ids[0], "target": ids[1], "source_page": 1,
+                                       "target_page": 2, "title": "An idea", "explanation": "Check both pages"})
+        self.lib.capture_comparison({"article_ids": ids, "question": "Compare?"})
+        network = self.lib.network_records("selected", article_ids=ids)
+        self.assertIn("paper-a", network["scope"]["label"])
+        self.assertIn(saved["title"], self.lib.export_network(network))
+        self.lib.delete_personal_relation(saved["id"])
+        remaining = self.lib.network_records("selected", article_ids=ids)
+        self.assertNotIn(saved["id"], [row["id"] for row in remaining["relations"]])
+        self.assertEqual(len(remaining["comparisons"]), 1)
+        self.assertNotIn(saved["title"], self.lib.export_network(remaining))
+
     def test_import_preview_commit_duplicate_and_restart(self):
         seed_note(self.lib, "paper-a", "保留既有笔记")
         original = self.lib.capture({"article_id": "paper-a", "question": "原问题", "page": 1})

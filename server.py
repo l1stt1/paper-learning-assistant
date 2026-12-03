@@ -156,7 +156,8 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
             raise ValueError("此文库格式需要更新版本的程序；未修改原资料。")
         if not isinstance(self.manifest.get("library_id"), str) or not self.manifest["library_id"]:
             raise ValueError("文库标识缺失，请检查 articles.json")
-        self.articles = {a["id"]: a for a in self.manifest["articles"]}
+        self.articles = {a["id"]: {**a, "short_title": a.get("short_title") or a["title"]}
+                         for a in self.manifest["articles"]}
         for article_id in self.articles:
             if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,100}", article_id):
                 raise ValueError("Invalid article ID")
@@ -315,6 +316,18 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
             if not row:
                 raise ValueError("问题不存在")
             return self.ai_record_state(json.loads(row[0]), ("question", aid))
+
+    def delete_question(self, aid, qid):
+        if not isinstance(qid, str) or not qid:
+            raise ValueError("请选择要删除的问答")
+        with self.lock, self.db(aid) as db:
+            if self.active_ai == ("question", aid, qid):
+                raise ValueError("这条问答正在生成，请等生成结束后再删除")
+            if any(json.loads(row[0]).get("parent_id") == qid for row in db.execute("SELECT payload FROM questions")):
+                raise ValueError("这条问答还有后续追问，请先从最后一条追问开始删除")
+            if not db.execute("DELETE FROM questions WHERE id=?", (qid,)).rowcount:
+                raise ValueError("这条问答不存在，请刷新记录")
+        return {"deleted_id": qid}
 
     def capture(self, body):
         aid = body["article_id"]
@@ -487,7 +500,7 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
                 image_path.write_bytes(image)
                 images.append(image_path)
             answer = self.model_backend.generate(SCHEMA, self.prompt(aid, q), images, run, timeout=600, kind="question")
-            if not isinstance(answer, dict) or any(not isinstance(answer.get(k), str) for k in ANSWER_FIELDS) or not isinstance(answer.get("related_concepts"), list):
+            if not isinstance(answer, dict) or any(not isinstance(answer.get(k), str) for k in ANSWER_FIELDS) or not answer["explanation"].strip() or not isinstance(answer.get("related_concepts"), list):
                 raise ValueError("智能解释格式不完整；问题已保存，可重试。")
             valid = {c["id"] for c in self.contents(aid)["concepts"]}
             answer["related_concepts"] = [v for v in answer["related_concepts"] if isinstance(v, str) and v in valid][:4]
@@ -514,7 +527,10 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
 
     def export(self, aid):
         article, content, state = self.article(aid), self.contents(aid), self.state(aid)
-        out = ["# " + article["short_title"] + " · 我的学习笔记", "", article["title"], "", "原文：https://doi.org/" + article["doi"], "", "## 我的阅读笔记", "", state["note"] or "尚未添加个人笔记。", "", "## 学习进度", ""]
+        out = ["# " + article["short_title"] + " · 我的学习笔记", "", article["title"], ""]
+        if article.get("doi"):
+            out += ["原文：https://doi.org/" + article["doi"], ""]
+        out += ["## 我的阅读笔记", "", state["note"] or "尚未添加个人笔记。", "", "## 学习进度", ""]
         for section in content["sections"]:
             out.append(("- [x] " if state["progress"].get(section["id"]) else "- [ ] ") + section["title"])
         out += ["", "## PDF高亮与批注", ""]
@@ -528,12 +544,18 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
         for cid, status in state["concepts"].items():
             if status["status"] in {"ignored", "unassessed"}:
                 continue
-            c = concepts[cid]
+            c = concepts.get(cid, {})
             source = c.get("zotero_source")
-            locator = "%s · PDF第%s页" % (source["attachment_title"], source["page"]) if source else "阅读版PDF页码：" + ", ".join(map(str, c["pages"]))
-            if not source and not c["pages"]:
+            pages = c.get("pages", [])
+            locator = "%s · PDF第%s页" % (source["attachment_title"], source["page"]) if source else "阅读版PDF页码：" + ", ".join(map(str, pages))
+            if not source and not pages:
                 locator = "未绑定原文页"
-            out += ["### " + c["term"], "", "状态：" + {"learning": "学习中", "mastered": "已掌握"}.get(status["status"], status["status"]), "", c["plain"], "", "论文语境：" + c["paper_context"], "", locator, ""]
+            out += ["### " + c.get("term", cid), "", "状态：" + {"learning": "学习中", "mastered": "已掌握"}.get(status["status"], status["status"]), ""]
+            if c.get("plain"):
+                out += [c["plain"], ""]
+            if c.get("paper_context"):
+                out += ["论文语境：" + c["paper_context"], ""]
+            out += [locator, ""]
             if status["last_answer"]:
                 out += ["个人解释：" + status["last_answer"]["explanation"], ""]
         out += ["## 我的阅读问答", ""]
@@ -547,7 +569,8 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
             out += ["### " + q["question"], "", locator + " · " + q["created_at"], "", q["quote"], ""]
             if q["answer"]:
                 for key, label in [("explanation", "解释"), ("paper_evidence", "论文证据"), ("background", "背景"), ("boundary", "边界"), ("check_question", "接着读时可以追问")]:
-                    out += ["**" + label + "**：" + q["answer"][key], ""]
+                    if q["answer"].get(key):
+                        out += ["**" + label + "**：" + q["answer"][key], ""]
             else:
                 out += ["尚未完成智能解释。", ""]
         return "\n".join(out)
@@ -764,10 +787,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_data(self.lib.compare(body.get("article_ids")))
             if path == "/api/relation":
                 return self.send_data({"relation": self.lib.add_relation(body)})
+            if path == "/api/relation/delete":
+                return self.send_data(self.lib.delete_personal_relation(body.get("relation_id")))
             if path == "/api/comparison":
                 return self.send_data({"comparison": self.lib.capture_comparison(body)})
             if path == "/api/comparison/retry":
                 return self.send_data({"comparison": self.lib.start_comparison(body.get("comparison_id"))})
+            if path == "/api/comparison/delete":
+                return self.send_data(self.lib.delete_comparison(body.get("comparison_id")))
             self.lib.article(body["article_id"])
             if path == "/api/state":
                 return self.send_data({"state": self.lib.update_state(body)})
@@ -775,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_data(self.lib.update_annotation(body))
             if path == "/api/question":
                 return self.send_data({"question": self.lib.capture(body)})
+            if path == "/api/question/delete":
+                return self.send_data(self.lib.delete_question(body["article_id"], body.get("question_id")))
             if path == "/api/retry":
                 return self.send_data({"question": self.lib.start_explanation(body["article_id"], body["question_id"])})
             return self.send_data({"error": "Not found"}, status=404)
