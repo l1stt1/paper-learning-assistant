@@ -48,6 +48,11 @@ class ComparisonEvidenceTests(unittest.TestCase):
         refs = {s["article_id"]: [next(iter(s["passages"]))] for s in sources}
         answer = {"summary": "Result", "agreements": "", "differences": "", "boundaries": "",
                   "hypotheses": "", "citations": refs}
+        spaced = {k: [" " + v[0] + "\n", v[0]] for k, v in refs.items()}
+        clean = self.lib.validate_comparison_answer({**answer, "citations": spaced}, self.record, sources)
+        self.assertEqual(len(clean["citations"]), len(spaced))
+        with self.assertRaisesRegex(ValueError, "页码"):
+            self.lib.validate_comparison_answer({**answer, "summary": "见 PDF 第 999 页"}, self.record, sources)
         for bad_refs in ([], ["nonexistent"], refs["paper-b"]):
             with self.subTest(bad_refs=bad_refs), self.assertRaisesRegex(ValueError, "引文编号"):
                 self.lib.validate_comparison_answer({**answer, "citations": {**refs, "paper-a": bad_refs}},

@@ -5,6 +5,73 @@ import re
 from math import log
 
 
+# Publishers may overlay two long, selectable paragraphs on an otherwise
+# image-only page. Keep the PDF and its displayed text intact. Only trim
+# recognisable margin notices from the evidence sent to the model.
+_NOTICE = re.compile(
+    r"copyright holder for this preprint|license to display the preprint|"
+    r"(?:bio|med)Rxiv preprint.{0,160}this version posted|"
+    r"this version posted.{0,160}(?:bio|med)Rxiv preprint", re.I | re.S)
+
+
+def evidence_text(text):
+    """Return one contiguous slice so every retained quote still exists verbatim."""
+    if not _NOTICE.search(text):
+        return text
+    lines = text.splitlines(keepends=True)
+
+    def margin(line):
+        return not line.strip() or (len(line) <= 600 and (
+            _NOTICE.search(line) or re.match(r"^[\s.]*CC-BY[-\w. ]+International license", line, re.I)
+            or re.fullmatch(r"available under (?:a )?licen[sc]e\.?", line.strip(), re.I)))
+
+    start, end = 0, len(lines)
+    while end and margin(lines[end-1]):
+        end -= 1
+    while start < end and margin(lines[start]):
+        start += 1
+    body = "".join(lines[start:end]).strip()
+    words = body.split()
+    if len(words) <= 3 and all(s.isdigit() for s in words):
+        return ""
+    return body
+
+
+def page_excerpt(text, selected="", limit=11500):
+    """Keep the selected passage in the submitted page context even on long pages."""
+    body = evidence_text(text)
+    if len(body) <= limit or not selected:
+        return body[:limit]
+    start = body.find(selected)
+    if start < 0:
+        return body[:limit]
+    start = max(0, min(start - max(0, limit - len(selected)) // 2, len(body) - limit))
+    return body[start:start + limit]
+
+
+_PAGE_LIST = r"\d+(?:\s*页?\s*[、,，和及–—\-~～至到]\s*第?\s*\d+)*"
+_PDF_LOCATOR = re.compile(rf"(?<![a-z])PDF\s*(?:第\s*({_PAGE_LIST})\s*页|pp?\.\s*({_PAGE_LIST}))", re.I)
+
+
+def check_pdf_references(text, pages, paper_pages=None):
+    """Check explicit locators, including ranges, without treating PDF versions or totals as citations."""
+    for ref in _PDF_LOCATOR.finditer(text):
+        allowed = pages
+        if paper_pages:
+            label = text[:ref.start()].rstrip(" ：:（(，,《》")
+            matches = [key for key in paper_pages if label.endswith(key)]
+            if matches:
+                allowed = paper_pages[max(matches, key=len)]
+        values = re.split(r"(\D+)", ref[1] or ref[2])
+        previous = None
+        for index in range(0, len(values), 2):
+            page = int(values[index]) if len(values[index]) <= 9 else -1
+            first = previous if index and re.search("[–—~～至到-]", values[index-1]) else page
+            if page < first or page - first >= len(allowed) or any(n not in allowed for n in range(first, page + 1)):
+                raise ValueError("回答中的 PDF 页码超出了本次提供的原文范围，请核对来源后重试。")
+            previous = page
+
+
 # Section headings bridge common questions in Chinese and English-language PDFs.
 SECTION_TERMS = (
     (r"公开|开放|下载|获取|获得|可用性|可及|存取|access|availab|public|download",
@@ -27,6 +94,7 @@ def query_terms(text):
 
 def article_evidence(pages, content, question, previous_question=""):
     """Rank across every PDF page, using the guide to link Chinese terms to source pages."""
+    pages = [evidence_text(page) for page in pages]
     texts = [text.lower() for text in pages]
     terms = query_terms(question)
     previous = query_terms(previous_question)[:24]

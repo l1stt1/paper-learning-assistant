@@ -64,6 +64,84 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             generation.validate_reading({"pages": [note]}, batch)
 
+    def page_note(self, number, **changes):
+        note = {field: "Recorded from image" for field in generation.PAGE_NOTE["properties"]
+                if field != "quotes"}
+        note.update(material_id="reading", page=number, source_ids=[])
+        return {**note, **changes}
+
+    def test_figure_with_only_publisher_notice_recovers_the_saved_batch_offline(self):
+        notice = ("Available under a license\nThe author has granted a license to display the preprint in perpetuity.\n\n"
+                  "The copyright holder for this preprint has retained all rights.")
+        batch = [{"material_id": "reading", "page": 7, "text": self.text * 2 + "\n\n" + notice},
+                 {"material_id": "reading", "page": 8, "text": "8\n\n492\n\n" + notice}]
+        shown, lookup = generation.indexed_pages(batch)
+        self.assertEqual(shown[1]["passages"], {})
+        self.assertEqual(shown[0]["passages"], {"1.1": self.text * 2})
+        raw = {"pages": [self.page_note(7, source_ids=[" 1.1 "]), self.page_note(8)]}
+        prior = self.run / "calls/reading-002-saved/response.json"
+        generation.save(prior, raw)
+        self.lib.ai_available = False
+        with patch.object(self.lib.model_backend, "generate") as request:
+            result = generation.model_json(self.lib, self.run, "reading-002", generation.READ_SCHEMA, "", [],
+                                           lambda: False, lambda value: generation.validate_reading(value, batch),
+                                           response_schema=generation.READ_RESPONSE,
+                                           decode=lambda value: generation.decode_reading(value, lookup))
+        request.assert_not_called()
+        self.assertEqual(generation.read(prior), raw)
+        self.assertEqual(generation.read(self.run / "reading-002.json"), result)
+        self.assertEqual(result["pages"][1]["quotes"], [])
+        self.assertEqual(result["pages"][1]["figures"], "Recorded from image")
+        self.assertEqual(result["pages"][0]["quotes"], [self.text * 2])
+
+    def test_omitted_page_sources_use_only_same_material_and_never_fix_wrong_ids(self):
+        batch = [{"material_id": "reading", "page": 2, "text": self.text * 13},
+                 {"material_id": "extra", "page": 2, "text": "Separate material only. " * 6}]
+        _, lookup = generation.indexed_pages(batch)
+        raw = {"pages": [self.page_note(2), self.page_note(2, material_id="extra")]}
+        decoded = generation.decode_reading(copy.deepcopy(raw), lookup)
+        generation.validate_reading(decoded, batch)
+        for note, source in zip(decoded["pages"], batch):
+            self.assertTrue(note["quotes"])
+            self.assertTrue(all(quote in source["text"] for quote in note["quotes"]))
+        for wrong in ("3.1", "2.1"):
+            raw["pages"][0]["source_ids"] = [wrong]
+            with self.assertRaises(ValueError):
+                generation.decode_reading(copy.deepcopy(raw), lookup)
+        with self.assertRaisesRegex(ValueError, "未覆盖"):
+            generation.validate_reading({"pages": decoded["pages"][:1]}, batch)
+
+    def test_item_evidence_still_requires_a_selected_main_text_passage(self):
+        _, lookup = generation.indexed_pages([{"primary": True, "page": 1, "text": self.text}])
+        concept = {"id": "one", "source_ids": [], "additional_pages": [1]}
+        value = generation.decode_module({"concepts": [concept]}, "concepts", lookup)
+        with self.assertRaisesRegex(ValueError, "每个条目"):
+            generation.validate_checks(value["evidence_checks"], value["concepts"], {1: self.text})
+
+    def test_notice_is_not_evidence_or_a_reason_to_discard_adjacent_text(self):
+        notice = "The copyright holder for this preprint has retained all rights."
+        page = self.text + "\n" + notice
+        shown, _ = generation.indexed_pages([{"text": page}])
+        self.assertEqual(shown[0]["passages"], {"1.1": self.text})
+        with self.assertRaisesRegex(ValueError, "摘录"):
+            generation.validate_checks([{"id": "item", "page": 1, "quote": notice}],
+                                       [{"id": "item", "pages": [1]}], {1: page})
+        with self.assertRaisesRegex(ValueError, "摘录"):
+            generation.validate_refs([{"article_id": "a", "page": 1, "quote": notice}], ["a"], {("a", 1): page})
+
+    def test_recover_stale_checkpoint_from_valid_response_before_rendering_or_calling(self):
+        schema = generation.obj(answer=generation.S)
+        generation.save(self.run / "guide.json", {"answer": "invalid"})
+        generation.save(self.run / "calls/guide-new/response.json", {"answer": "usable"})
+        def check(result):
+            if result["answer"] != "usable":
+                raise ValueError("obsolete")
+        self.lib.ai_available = False
+        result = generation.model_json(self.lib, self.run, "guide", schema, "",
+                                       lambda: self.fail("Unexpected render"), lambda: False, check)
+        self.assertEqual(result, {"answer": "usable"})
+        self.assertEqual(generation.read(self.run / "guide.json"), result)
+
     def test_id_preservation_and_personal_namespace(self):
         old = [{"id": "existing"}]
         with self.assertRaisesRegex(ValueError, "既有ID"):
@@ -76,6 +154,19 @@ class GenerationTests(unittest.TestCase):
     def test_pdf_word_wrap_hyphen_is_not_a_changed_quote(self):
         self.assertTrue(generation.check_quote("embedding to a vector of all zeroes", "embedding to a vec-tor of all zeroes"))
         self.assertFalse(generation.check_quote("the difference is -0.5 between groups", "the difference is 0.5 between groups"))
+
+    def test_exact_passage_ending_at_a_hyphenated_line_break_remains_verifiable(self):
+        prefix = "This paragraph precedes the ad-\n"
+        text = "Background information " * 15 + prefix + "justed values " + "in these samples " * 15
+        page = {"material_id": "reading", "page": 3, "text": text, "primary": True}
+        _, lookup = generation.indexed_pages([page])
+        first = lookup["1.1"][1]
+        self.assertTrue(first.endswith("ad-"))
+        self.assertTrue(generation.check_quote(first, text))
+        self.assertFalse(generation.check_quote(first.replace("precedes", "follows"), text))
+        value = {"pages": [{"material_id": "reading", "page": 3, "source_ids": []}]}
+        generation.validate_reading(generation.decode_reading(value, lookup), [page])
+        self.assertIn(first, value["pages"][0]["quotes"])
 
     def test_each_learning_item_requires_its_own_source(self):
         items = [{"id": "one", "pages": [1]}, {"id": "two", "pages": [2]}]

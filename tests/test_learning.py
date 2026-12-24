@@ -78,6 +78,28 @@ class LearningTests(unittest.TestCase):
         self.assertIn("示例中的比例怎样计算？", prompt)
         self.assertEqual(child["quote"], parent["quote"])
 
+    def test_long_page_excerpt_includes_selected_text_and_omits_unrelated_notice(self):
+        from question_evidence import article_evidence, page_excerpt
+        tail = "The selected passage near the end."
+        page = "Introductory text. " * 850 + tail
+        excerpt = page_excerpt(page, tail)
+        self.assertIn(tail, excerpt)
+        self.assertLessEqual(len(excerpt), 11500)
+        notice = "12\n\nCopyright holder for this preprint. The author grants a license to display the preprint."
+        sources, _ = article_evidence([notice, page], {}, "selected passage")
+        self.assertEqual([s["pdf_page"] for s in sources], [2])
+
+    def test_explicit_locators_check_each_page_without_matching_document_properties(self):
+        from question_evidence import check_pdf_references
+        supported = {1, 3}
+        for text in ("PDF 2.0", "这份 PDF 41 页", "见 PDF 第 1、3 页", "PDF p. 3"):
+            check_pdf_references(text, supported)
+        check_pdf_references("见 PDF 第 1 至第 3 页", {1, 2, 3})
+        for text in ("PDF 第1、999页", "PDF 第1至第999页", "PDF 第1-3页", "PDF pp. 1–3",
+                     "甲文 PDF 第3页", "PDF 第1至9999999999页"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "页码"):
+                check_pdf_references(text, supported, {"甲文": {1}, "乙文": {3}})
+
     def test_05_invalid_requests_do_not_write(self):
         with self.assertRaises(ValueError):
             self.lib.capture({"article_id": "../../other", "question": "test"})

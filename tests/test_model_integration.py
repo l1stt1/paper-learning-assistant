@@ -74,6 +74,31 @@ class ModelIntegrationTests(unittest.TestCase):
         model.assert_called_once()
         self.assertEqual(self.lib.state("paper-b")["questions"], [])
 
+    def test_depth_changes_tutoring_instructions_without_changing_model_settings(self):
+        self.activate()
+        self.lib.configure_model({"reasoning_effort": "high", "max_output_tokens": 16384})
+        for depth, expected in (("plain", "日常语言"), ("standard", "为何采用该方法"), ("deep", "替代解释")):
+            q = self.lib.capture({"article_id": "paper-a", "question": "Explain", "page": 1, "depth": depth})
+            self.assertIn(expected, self.lib.prompt("paper-a", q))
+            self.assertEqual(self.lib.model_backend.settings()["reasoning_effort"], "high")
+            self.assertEqual(self.lib.model_backend.settings()["max_output_tokens"], 16384)
+
+    def test_bad_page_in_explanation_is_not_saved_as_completed(self):
+        self.activate()
+        answer = {**{name: "" for name in ANSWER_FIELDS}, "related_concepts": [], "explanation": "General concept"}
+        self.assertEqual(self.run_question(answer)[0]["status"], "completed")
+        answer["paper_evidence"] = "见PDF第999页"
+        record, _ = self.run_question(answer)
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("页码", record["error"])
+
+    def test_image_only_page_requires_the_actual_image_for_a_page_reference(self):
+        q = self.lib.capture({"article_id": "paper-a", "question": "What is shown?", "page": 1, "source_scope": "page"})
+        self.lib.pages["paper-a"] = ["8\n\nCopyright holder for this preprint"]
+        self.assertEqual(self.lib.question_prompt("paper-a", q)[1], set())
+        q["include_image"] = True
+        self.assertEqual(self.lib.question_prompt("paper-a", q)[1], {1})
+
     def test_comparison_still_rejects_unsupported_citations(self):
         self.activate()
         answer = {key: "Evidence summary" for key in COMPARISON_ANSWER_FIELDS}

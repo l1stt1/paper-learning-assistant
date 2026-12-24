@@ -57,6 +57,7 @@ import { createModelSettingsManager } from "/model-settings.js";
   const attachmentPage = (value) => Math.max(1, Number.parseInt(value, 10) || 1);
   const cleanZoteroSource = (value) => value && /^[A-Z0-9]{8}$/.test(value.attachment_key || "") ? {
     attachment_key: value.attachment_key, attachment_title: value.attachment_title || value.title || "Zotero 附件",
+    ...(value.content_md5 ? { content_md5: value.content_md5 } : {}),
     page: attachmentPage(value.page), ...(value.page_label ? { page_label: value.page_label } : {}),
   } : null;
   const sourceLabel = (value) => {
@@ -664,7 +665,8 @@ import { createModelSettingsManager } from "/model-settings.js";
         article_id: articleId, question, source_scope: $("question-scope").value, reading_page: model.page,
         page: usingPage() ? (model.zoteroSource ? 1 : pageNumber($("question-page").value)) : model.page,
         quote: usingPage() ? $("quote-input").value.trim() : "",
-        zotero_source: usingPage() && model.zoteroSource ? { attachment_key: model.zoteroSource.attachment_key, page: attachmentPage($("question-page").value) } : null,
+        zotero_source: usingPage() && model.zoteroSource ? { attachment_key: model.zoteroSource.attachment_key,
+          page: attachmentPage($("question-page").value), content_md5: model.zoteroSource.content_md5 } : null,
         concept_id: model.conceptId, depth: $("question-depth").value, parent_id: model.parentId,
         generate, include_image: usingPage() && $("include-image").checked, term: captureConcept ? term : "", capture_concept: captureConcept,
       });
