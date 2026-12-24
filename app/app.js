@@ -3,7 +3,7 @@ import { createLibraryManager } from "/library.js";
 import { createZoteroManager } from "/zotero.js";
 import { createTopicsManager } from "/topics.js";
 import { createStudyManager } from "/study.js";
-import { createModelSettingsManager } from "/model-settings.js";
+import { createModelSettingsManager, parameterLabel } from "/model-settings.js";
 
 "use strict";
 
@@ -120,6 +120,7 @@ import { createModelSettingsManager } from "/model-settings.js";
     $("question-scope").value = draft.sourceScope === "page" || legacyReference ? "page" : "article";
     $("question-page").value = model.zoteroSource ? attachmentPage(draft.page || model.zoteroSource.page) : pageNumber(draft.page || model.page);
     $("question-depth").value = ["plain", "standard", "deep"].includes(draft.depth) ? draft.depth : "standard";
+    modelSettingsManager?.previewCalls();
     $("include-image").checked = Boolean(draft.includeImage);
     $("capture-concept").checked = Boolean(draft.captureConcept);
     $("concept-term").value = string(draft.term).slice(0, 150);
@@ -802,6 +803,9 @@ import { createModelSettingsManager } from "/model-settings.js";
   }
 
   function renderQuestionContent(target, question, parentIds) {
+    if (question.request_parameters && ["running", "completed"].includes(question.status)) {
+      target.append(el("p", "field-help call-parameters", parameterLabel(question.request_parameters)));
+    }
     if (question.zotero_source) target.append(el("p", "zotero-answer-source", `来源：${sourceLabel(question.zotero_source)}（附件独立计页）`));
     if (question.status === "running") target.append(el("p", "question-message loading-pulse", "正在结合原文生成解释。问题已保存，可以继续阅读。"));
     if (question.status === "saved") target.append(el("p", "question-message", question.error || "这个问题已保存，尚未调用智能解释。"));

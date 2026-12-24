@@ -21,10 +21,10 @@ DEFAULTS = {
     "base_url": "https://api.openai.com/v1",
     "model": "",
     "key_env": "OPENAI_API_KEY",
-    "reasoning_effort": "",
-    # None omits the parameter, "auto" uses a task budget, integers are manual.
-    # Existing settings keep their saved numeric ceiling.
-    "max_output_tokens": None,
+    # Fresh API configurations use per-request settings. Explicit service
+    # defaults ("", None) and saved manual values remain distinct.
+    "reasoning_effort": "auto",
+    "max_output_tokens": "auto",
 }
 # Client-side budgets, not provider defaults. The form uses the same table.
 # First column: questions and page batches. Second: longer study and comparison calls.
@@ -32,6 +32,16 @@ AUTO_LIMITS = {
     "none": (4096, 8192), "minimal": (8192, 16384), "low": (8192, 16384),
     "": (16384, 32768), "medium": (16384, 32768), "high": (32768, 49152),
     "xhigh": (49152, 65536), "max": (65536, 98304),
+}
+# Each task chooses an effort and a column of AUTO_LIMITS. The single-paper
+# comparison material is part of "study"; interactive comparison is cross-paper.
+TASK_ROUTES = {
+    "question": ("medium", 0),
+    "question_deep": ("high", 0),
+    "study_pages": ("medium", 0),
+    "study": ("medium", 1),
+    "comparison": ("high", 1),
+    "study_cross": ("high", 1),
 }
 REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 MODEL_PROFILES = {
@@ -114,7 +124,7 @@ def compatibility_error(settings):
     profile = model_profile(settings)
     if not profile:
         return ""
-    if settings["reasoning_effort"] and settings["reasoning_effort"] not in profile["efforts"]:
+    if settings["reasoning_effort"] not in ("", "auto") and settings["reasoning_effort"] not in profile["efforts"]:
         return "当前模型不支持所选推理强度，请改为服务默认或选择支持的强度。"
     limit = settings["max_output_tokens"]
     if isinstance(limit, int) and limit > profile["limit"]:
@@ -122,14 +132,27 @@ def compatibility_error(settings):
     return ""
 
 
-def output_limit(settings, kind):
-    limit = settings["max_output_tokens"]
-    if limit != "auto":
-        return limit
-    short, long = AUTO_LIMITS[settings["reasoning_effort"]]
-    target = short if kind in ("question", "study_pages") else long
+def request_parameters(settings, kind):
+    """Resolve one request without changing the shared settings or other calls."""
     profile = model_profile(settings)
-    return min(target, profile["limit"]) if profile else target
+    preferred, column = TASK_ROUTES.get(kind, ("", 1))
+    effort = settings["reasoning_effort"]
+    if effort == "auto":
+        effort = preferred if profile and preferred in profile["efforts"] else ""
+    limit = settings["max_output_tokens"]
+    if limit == "auto":
+        if not profile and settings["reasoning_effort"] == "auto":
+            # Do not guess compatible settings for an unrecognized API.
+            limit = None
+        else:
+            limit = AUTO_LIMITS[effort][column]
+            if profile:
+                limit = min(limit, profile["limit"])
+    return {"reasoning_effort": effort, "max_output_tokens": limit}
+
+
+def output_limit(settings, kind):
+    return request_parameters(settings, kind)["max_output_tokens"]
 
 
 def _validated_settings(value):
@@ -158,7 +181,8 @@ def _validated_settings(value):
         raise ValueError("使用 API 前请明确填写模型名称。")
     if model_profile(result):
         result["model"] = result["model"].lower()
-    if not isinstance(result["reasoning_effort"], str) or result["reasoning_effort"] not in AUTO_LIMITS:
+    effort = result["reasoning_effort"]
+    if not isinstance(effort, str) or (effort != "auto" and effort not in AUTO_LIMITS):
         raise ValueError("推理强度设置无效；可留空以使用模型默认值。")
     limit = result["max_output_tokens"]
     if limit is not None and limit != "auto" and not (type(limit) is int and 256 <= limit <= 131072):
@@ -257,7 +281,10 @@ class ModelBackend:
             available, message = self._readiness(settings)
             return {
                 "settings": settings,
-                "model_options": {"profiles": MODEL_PROFILES, "auto": {k or "default": v for k, v in AUTO_LIMITS.items()}},
+                "model_options": {"profiles": MODEL_PROFILES, "auto": {k or "default": v for k, v in AUTO_LIMITS.items()},
+                                  "routes": TASK_ROUTES},
+                "request_parameters": {kind: request_parameters(settings, kind) for kind in TASK_ROUTES}
+                                      if settings["backend"] == "openai" else {},
                 "available": available,
                 "message": message,
                 "label": "Codex CLI" if settings["backend"] == "codex" else "API · " + settings["model"],
@@ -383,14 +410,15 @@ class ModelBackend:
         body = {"model": settings["model"], "input": [{"role": "user", "content": content}],
                 "text": {"format": {"type": "json_schema", "name": "learning_result", "strict": True, "schema": schema}},
                 "store": False}
-        limit = output_limit(settings, record["kind"])
-        if limit is not None:
-            body["max_output_tokens"] = limit
-        if settings["reasoning_effort"]:
-            body["reasoning"] = {"effort": settings["reasoning_effort"]}
+        parameters = request_parameters(settings, record["kind"])
+        record.update(parameters)
+        if parameters["max_output_tokens"] is not None:
+            body["max_output_tokens"] = parameters["max_output_tokens"]
+        if parameters["reasoning_effort"]:
+            body["reasoning"] = {"effort": parameters["reasoning_effort"]}
         # Long requests can outlast a network idle timeout. Keep compatible
         # providers on their original JSON transport, with no retry or fallback.
-        if settings["base_url"] == DEFAULTS["base_url"] and record["kind"] in ("study", "study_pages", "comparison"):
+        if settings["base_url"] == DEFAULTS["base_url"] and record["kind"] in ("study", "study_pages", "study_cross", "comparison"):
             body["stream"] = True
         request = Request(settings["base_url"] + "/responses", data=json.dumps(body).encode("utf-8"),
                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + credential}, method="POST")

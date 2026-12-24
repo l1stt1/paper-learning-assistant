@@ -94,6 +94,13 @@ dialog { max-width:570px;width:calc(100% - 32px);border:1px solid #dbe4d4;border
 .model-settings-dialog { max-width:660px;max-height:90vh;overflow:auto; }.model-settings-dialog h2 { margin:0; }.model-settings-dialog .model-settings-current { color:var(--ink);font-weight:600;overflow-wrap:anywhere; }
 .model-settings-dialog fieldset { border:0;margin:0;padding:0;min-width:0; }.model-settings-dialog label { display:block;margin:15px 0 7px;font-size:12px;color:#53685a; }.model-settings-dialog input,.model-settings-dialog select { width:100%;font-size:12px; }.model-settings-dialog .field-help { margin:8px 0 14px; }.model-settings-dialog .is-error { color:var(--danger); }
 .model-advanced { margin:18px 0; }.model-advanced summary { cursor:pointer;font-size:12px;color:var(--accent); }.model-settings-grid { display:grid;grid-template-columns:1fr 1fr;gap:16px; }.model-settings-grid>div { min-width:0; }.model-settings-actions { display:flex;gap:10px;flex-wrap:wrap;margin-top:18px; }
+.model-preview { width:100%;border-collapse:collapse;margin:16px 0 8px;font-size:12px;line-height:1.55; }
+.model-preview th,.model-preview td { border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;font-weight:400; }
+.model-preview thead th { background:#eef4ee;color:var(--accent);font-weight:600; }
+.model-preview td { white-space:nowrap;font-variant-numeric:tabular-nums; }
+.model-preview tr>:last-child { text-align:right; }
+.call-parameters { color:var(--accent);font-variant-numeric:tabular-nums; }
+@media (max-width:480px) { .model-preview th,.model-preview td { padding:6px 4px;font-size:11px; } }
 .model-usage { margin-top:23px;border-top:1px solid var(--line);padding-top:18px; }.model-usage h3 { font-size:14px;font-weight:600;margin:0 0 12px; }.model-usage dl { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin:0; }.model-usage dl>div { display:flex;justify-content:space-between;gap:10px;font-size:11px; }.model-usage dt { color:var(--muted); }.model-usage dd { margin:0;font-variant-numeric:tabular-nums; }
 @media (max-width:680px) { .sidebar-footer { grid-column:1/-1;grid-row:5;padding-top:2px;margin-top:0; }.model-settings-dialog { padding:22px; }.model-settings-grid,.model-usage dl { grid-template-columns:1fr; } }
 @media (min-width:1650px) { .reading-layout { grid-template-columns:minmax(0,1fr) 390px; }main { padding:36px 48px 60px; }.article-header { padding-left:48px;padding-right:48px; }.tabbar { padding-left:48px; }.question-panel { padding:30px; }.paper-sheet { padding:40px 46px; } }

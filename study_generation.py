@@ -200,7 +200,7 @@ def validate_schema(value, schema, where="结果"):
         raise ValueError(where + "的值无效")
 
 
-def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validator, *, response_schema=None, decode=None):
+def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validator, *, kind="study", response_schema=None, decode=None):
     """Each validated checkpoint can be republished without another model call."""
     def checked_response(result):
         # Older saved responses and all validated checkpoints use the published format.
@@ -249,8 +249,7 @@ def model_json(lib, run_dir, name, schema, prompt, images, should_stop, validato
             lib.active_ai = ("study", str(run_dir))
         result = lib.model_backend.generate(response_schema or schema, prompt, images() if callable(images) else images,
                                             call_dir, output_file="response.json",
-                                            schema_file="schema.json", timeout=900,
-                                            kind="study_pages" if name.startswith("reading-") else "study")
+                                            schema_file="schema.json", timeout=900, kind=kind)
         result = checked_response(result)
         save(checkpoint, result)
         return result
@@ -351,7 +350,7 @@ def read_materials(lib, aid, materials, pages, run_dir, report, should_stop):
             "参考文献或报告清单应如实标记，不把它们算作补充实验结果。不得遗漏页。\n"
             + json.dumps({"article": {k: lib.articles[aid].get(k, "") for k in ("title", "doi", "source_note")}, "pages": shown_pages}, ensure_ascii=False))
         result = model_json(lib, run_dir, name, READ_SCHEMA, prompt, batch_images, should_stop,
-                            lambda result: validate_reading(result, batch), response_schema=READ_RESPONSE,
+                            lambda result: validate_reading(result, batch), kind="study_pages", response_schema=READ_RESPONSE,
                             decode=lambda value: decode_reading(value, lookup))
         notes.extend(result["pages"])
     return notes
@@ -592,7 +591,8 @@ def generate_cross(lib, article_ids, run_dir, report, publish, should_stop, modu
             raise ValueError(f"《{missing}》缺少来源页码或可引用文字，无法生成完整跨文总结。请核对主阅读 PDF 和导读页码。")
         result = model_json(lib, run_dir, module, schema,
                             BASE_PROMPT + instruction + "仅引用source_pages；学习内容是二级材料，不得拿其措辞伪作原文摘录。\n" + material,
-                            [], should_stop, validator, response_schema=relation_response if module == "relations" else SUMMARY_RESPONSE,
+                            [], should_stop, validator, kind="study_cross",
+                            response_schema=relation_response if module == "relations" else SUMMARY_RESPONSE,
                             decode=lambda value: decode_cross(value, module, lookup))
         publish(module, result if module == "relations" else {"summary": result})
         output[module] = result["relations"] if module == "relations" else result

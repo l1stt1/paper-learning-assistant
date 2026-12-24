@@ -27,7 +27,7 @@ from zotero_integration import ZoteroFeatures, ZoteroError
 from topic_features import TopicFeatures
 from zotero_topic_import import ZoteroTopicImports
 from study_features import StudyFeatures
-from model_backend import ModelBackend
+from model_backend import ModelBackend, request_parameters
 from question_evidence import article_evidence, check_pdf_references, page_excerpt
 from app_version import PRODUCT, VERSION
 from profile_store import ProfileLock, profile_run_path, resolve_profile_root, write_service_info
@@ -72,6 +72,10 @@ def join_reading_lines(lines):
     # Keep real compound hyphens (RNA-seq, pull-down), including at a line end.
     text = re.sub(r"(?<=[A-Za-z])-\s*\n\s*(?!(?:and|or)\b)(?=[A-Za-z])", "-", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def question_kind(question):
+    return "question_deep" if question.get("depth") == "deep" else "question"
 
 
 def extract_reading_text(page):
@@ -493,6 +497,13 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
             q.update(status="running", error="")
             self.active_ai = ("question", aid, qid)
             try:
+                # Model configuration cannot change while the generation lock
+                # is held. Preserve this call's parameters even after a switch.
+                settings = self.model_backend.settings()
+                if settings["backend"] == "openai":
+                    q["request_parameters"] = request_parameters(settings, question_kind(q))
+                else:
+                    q.pop("request_parameters", None)
                 self.save_question(aid, q)
                 threading.Thread(target=self.explain, args=(aid, q.copy()), daemon=True).start()
             except Exception:
@@ -517,7 +528,7 @@ class Library(LibraryFeatures, ZoteroFeatures, TopicFeatures, ZoteroTopicImports
                 image_path.write_bytes(image)
                 images.append(image_path)
             prompt, source_pages = self.question_prompt(aid, q)
-            answer = self.model_backend.generate(SCHEMA, prompt, images, run, timeout=600, kind="question")
+            answer = self.model_backend.generate(SCHEMA, prompt, images, run, timeout=600, kind=question_kind(q))
             if not isinstance(answer, dict) or any(not isinstance(answer.get(k), str) for k in ANSWER_FIELDS) or not answer["explanation"].strip() or not isinstance(answer.get("related_concepts"), list):
                 raise ValueError("智能解释格式不完整；问题已保存，可重试。")
             for field in ANSWER_FIELDS:
