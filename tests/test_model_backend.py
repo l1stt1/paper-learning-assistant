@@ -1,6 +1,7 @@
 """Exercise the model boundary with fake transport; no live credentials or requests."""
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,59 @@ class ModelBackendTests(unittest.TestCase):
 
     def generate(self, **kwargs):
         return self.backend.generate(SCHEMA, "Private reading context stays out of usage logs.", [], self.run, **kwargs)
+
+    def stream_transport(self, trailer):
+        opener = Mock()
+        delta = b'event: response.output_text.delta\r\ndata: {"type":"response.output_text.delta","delta":"partial"}\r\n\r\n'
+        reply = io.BytesIO(b": keepalive\r\n\r\n" + delta + trailer)
+        reply.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+        opener.open.return_value = reply
+        return opener
+
+    def test_long_official_calls_use_only_the_complete_stream_result(self):
+        self.api()
+        event = json.dumps(response()).encode()
+        for kind in ("study", "study_pages", "comparison"):
+            opener = self.stream_transport(b'data: {"type":"response.completed",\ndata: "response":' + event + b'}\n\n')
+            with patch.object(models, "build_opener", return_value=opener):
+                self.assertEqual(self.generate(kind=kind), {"answer": "source-bound result"})
+            body = json.loads(opener.open.call_args.args[0].data)
+            self.assertIs(body["stream"], True)
+            self.assertIs(body["store"], False)
+            opener.open.assert_called_once()
+        self.assertEqual(self.backend.status()["usage"]["total_tokens"], 168)
+        self.assertNotIn("partial", (self.run / "answer.json").read_text())
+
+    def test_partial_failed_and_inconsistent_streams_never_save_or_retry(self):
+        self.api()
+        for trailer, code in (
+            (b"", "network"), (b"data: [DONE]\n\n", "network"),
+            (b"data: invalid\n\n", "invalid_response"),
+            (b'data: {"type":"response.completed","response":{"status":"incomplete"}}\n\n', "invalid_response"),
+            (b'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n', "incomplete"),
+            (b'data: {"type":"error","message":"private"}\n\n', "stream_error"),
+        ):
+            with self.subTest(code=code, trailer=trailer):
+                opener = self.stream_transport(trailer)
+                with patch.object(models, "build_opener", return_value=opener):
+                    with self.assertRaises(models.ModelBackendError) as caught:
+                        self.generate(kind="study")
+                self.assertEqual(caught.exception.code, code)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertFalse((self.run / "answer.json").exists())
+                opener.open.assert_called_once()
+
+    def test_stream_limits_and_custom_provider_json_compatibility(self):
+        with self.assertRaises(TimeoutError):
+            models._read_stream(io.BytesIO(), 0)
+        with patch.object(models, "MAX_RESPONSE_BYTES", 8), self.assertRaises(models.ModelBackendError):
+            models._read_stream(io.BytesIO(b"data: 1234\n\n"), float("inf"))
+        for url, kind in (("https://example.invalid/v1", "study"), (models.DEFAULTS["base_url"], "question")):
+            self.api(base_url=url)
+            opener = self.fake_transport(response())
+            with patch.object(models, "build_opener", return_value=opener):
+                self.assertEqual(self.generate(kind=kind), {"answer": "source-bound result"})
+            self.assertNotIn("stream", json.loads(opener.open.call_args.args[0].data))
 
     def restored_backend(self, settings, marker):
         self.backend.data_root.mkdir(parents=True, exist_ok=True)
@@ -177,6 +231,99 @@ class ModelBackendTests(unittest.TestCase):
             contents = path.read_text(encoding="utf-8")
             self.assertNotIn(FAKE_CREDENTIAL, contents)
             self.assertNotIn("Read this figure", contents)
+
+    def test_output_modes_apply_to_requests_and_survive_reopening(self):
+        self.api(model="gpt-6.3-Astra", reasoning_effort="high")
+        self.assertEqual(self.backend.settings()["model"], "gpt-6.3-astra")
+        self.assertEqual(self.backend.settings()["max_output_tokens"], "auto")
+        for value, kind, expected in [(None, "study", None), ("auto", "question", 32768),
+                                       ("auto", "study_pages", 32768), ("auto", "study", 49152),
+                                       ("auto", "comparison", 49152), (16384, "study", 16384)]:
+            with self.subTest(value=value, kind=kind):
+                self.backend.configure({"max_output_tokens": value})
+                reopened = models.ModelBackend(self.backend.data_root, lambda: None)
+                self.assertEqual(reopened.settings()["max_output_tokens"], value)
+                opener = self.fake_transport(response())
+                with patch.object(models, "build_opener", return_value=opener):
+                    reopened.generate(SCHEMA, "Brief", [], self.run, kind=kind)
+                body = json.loads(opener.open.call_args.args[0].data)
+                self.assertEqual(body["reasoning"], {"effort": "high"})
+                if expected is None:
+                    self.assertNotIn("max_output_tokens", body)
+                else:
+                    self.assertEqual(body["max_output_tokens"], expected)
+        self.backend.configure({"max_output_tokens": None, "reasoning_effort": ""})
+        opener = self.fake_transport(response())
+        with patch.object(models, "build_opener", return_value=opener):
+            self.generate()
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertNotIn("max_output_tokens", body)
+        self.assertNotIn("reasoning", body)
+
+    def test_automatic_defaults_are_per_call_and_match_display_and_usage(self):
+        status = self.api(model="gpt-6.3-astra")
+        self.assertEqual(status["settings"]["reasoning_effort"], "auto")
+        self.assertEqual(status["settings"]["max_output_tokens"], "auto")
+        original = self.backend.settings_path.read_bytes()
+        kinds = ["question", "question_deep", "study", "study_pages", "study_cross", "comparison"]
+        opener = self.fake_transport(response())
+        def send(kind):
+            self.backend.generate(SCHEMA, kind, [], self.run / kind, kind=kind)
+        with patch.object(models, "build_opener", return_value=opener), ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(send, kinds))
+        self.assertEqual(opener.open.call_count, len(kinds))
+        for call in opener.open.call_args_list:
+            body = json.loads(call.args[0].data)
+            kind = body["input"][0]["content"][0]["text"]
+            actual = {"reasoning_effort": body["reasoning"]["effort"], "max_output_tokens": body["max_output_tokens"]}
+            self.assertEqual(actual, status["request_parameters"][kind])
+            log = json.loads((self.run / kind / "model-call.json").read_text())
+            self.assertEqual({k: log[k] for k in actual}, actual)
+            self.assertEqual(body.get("stream", False), not kind.startswith("question"))
+        self.assertEqual(original, self.backend.settings_path.read_bytes())
+
+    def test_auto_respects_model_support_and_independent_overrides(self):
+        self.api(model="gpt-6.3-astra")
+        for overrides, effort, limit in (
+            ({"max_output_tokens": None}, "high", None),
+            ({"max_output_tokens": 22000}, "high", 22000),
+            ({"max_output_tokens": "auto", "reasoning_effort": "low"}, "low", 8192),
+            ({"reasoning_effort": ""}, None, 16384),
+            ({"reasoning_effort": "auto", "model": "gpt-4o"}, None, 16384),
+            ({"model": "other-model"}, None, None),
+            ({"model": "gpt-6.3-astra", "base_url": "https://example.invalid/v1"}, None, None),
+            ({"max_output_tokens": 9000}, None, 9000),
+            ({"reasoning_effort": "medium"}, "medium", 9000),
+        ):
+            with self.subTest(overrides=overrides):
+                self.backend.configure(overrides)
+                reopened = models.ModelBackend(self.backend.data_root, lambda: None)
+                opener = self.fake_transport(response())
+                with patch.object(models, "build_opener", return_value=opener):
+                    reopened.generate(SCHEMA, "Explain", [], self.run, kind="question_deep")
+                body = json.loads(opener.open.call_args.args[0].data)
+                self.assertEqual(body.get("reasoning"), {"effort": effort} if effort else None)
+                self.assertEqual(body.get("max_output_tokens"), limit)
+                self.assertEqual("reasoning" in body, effort is not None)
+                self.assertEqual("max_output_tokens" in body, limit is not None)
+        self.assertEqual(self.backend.configure({"backend": "codex"})["request_parameters"], {})
+
+    def test_known_limits_are_checked_before_save_and_custom_endpoints_stay_independent(self):
+        self.api(model="gpt-6-luna", reasoning_effort="none", max_output_tokens="auto")
+        saved = self.backend.settings_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "推理强度"):
+            self.backend.configure({"model": "gpt-6.3-astra"})
+        with self.assertRaisesRegex(ValueError, "128000"):
+            self.backend.configure({"max_output_tokens": 131072})
+        self.assertEqual(self.backend.settings_path.read_bytes(), saved)
+        self.backend.configure({"model": "gpt-6.3-astra", "reasoning_effort": "max"})
+        self.assertEqual(models.output_limit(self.backend.settings(), "question"), 65536)
+        self.backend.configure({"model": "gpt-4o", "reasoning_effort": ""})
+        self.assertEqual(models.output_limit(self.backend.settings(), "study"), 16384)
+        self.backend.configure({"base_url": "https://example.invalid/v1", "model": "gpt-6.3-Astra",
+                                "reasoning_effort": "none", "max_output_tokens": 131072})
+        self.assertEqual(self.backend.settings()["model"], "gpt-6.3-Astra")
+        self.assertEqual(models.output_limit(self.backend.settings(), "study"), 131072)
 
     def test_api_readiness_is_local_and_no_missing_configuration_request(self):
         with patch.object(models, "build_opener") as network:

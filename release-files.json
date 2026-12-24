@@ -42,6 +42,7 @@
     "scripts/build_release.py",
     "tests/legacy_fixtures.py",
     "tests/synthetic_library.py",
+    "tests/test_automatic_routing.py",
     "tests/test_backup.py",
     "tests/test_comparison_deletion.py",
     "tests/test_comparison_evidence.py",

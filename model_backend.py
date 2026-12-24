@@ -21,8 +21,35 @@ DEFAULTS = {
     "base_url": "https://api.openai.com/v1",
     "model": "",
     "key_env": "OPENAI_API_KEY",
-    "reasoning_effort": "",
-    "max_output_tokens": 16384,
+    # Fresh API configurations use per-request settings. Explicit service
+    # defaults ("", None) and saved manual values remain distinct.
+    "reasoning_effort": "auto",
+    "max_output_tokens": "auto",
+}
+# Client-side budgets, not provider defaults. The form uses the same table.
+# First column: questions and page batches. Second: longer study and comparison calls.
+AUTO_LIMITS = {
+    "none": (4096, 8192), "minimal": (8192, 16384), "low": (8192, 16384),
+    "": (16384, 32768), "medium": (16384, 32768), "high": (32768, 49152),
+    "xhigh": (49152, 65536), "max": (65536, 98304),
+}
+# Each task chooses an effort and a column of AUTO_LIMITS. The single-paper
+# comparison material is part of "study"; interactive comparison is cross-paper.
+TASK_ROUTES = {
+    "question": ("medium", 0),
+    "question_deep": ("high", 0),
+    "study_pages": ("medium", 0),
+    "study": ("medium", 1),
+    "comparison": ("high", 1),
+    "study_cross": ("high", 1),
+}
+REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+MODEL_PROFILES = {
+    **{name: {"efforts": REASONING_LEVELS, "limit": 128000}
+       for name in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol")},
+    **{name: {"efforts": ["none", *REASONING_LEVELS], "limit": 128000}
+       for name in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra")},
+    "gpt-4o": {"efforts": [], "limit": 16384},
 }
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,119}\Z")
@@ -43,8 +70,89 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def _read_stream(response, deadline):
+    """Read Responses API SSE to the terminal event. Never publish partial deltas."""
+    data = []
+    size = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        line = response.readline(MAX_RESPONSE_BYTES + 1)
+        size += len(line)
+        if size > MAX_RESPONSE_BYTES:
+            raise ModelBackendError("response_too_large", "模型 API 返回的单次事件过大，未保存结果。")
+        if not line:
+            break
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+        if line:
+            continue
+        size = 0
+        if not data:
+            continue
+        payload = b"\n".join(data)
+        data.clear()
+        if payload == b"[DONE]":
+            break
+        try:
+            event = json.loads(payload)
+        except (ValueError, UnicodeError):
+            raise ModelBackendError("invalid_response", "模型 API 返回的事件无法读取，未保存部分结果。") from None
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind in ("response.completed", "response.incomplete", "response.failed"):
+            result = event.get("response")
+            if not isinstance(result, dict) or result.get("status") != kind.split(".")[1]:
+                raise ModelBackendError("invalid_response", "模型 API 返回的结束状态不一致，未保存部分结果。")
+            return result
+        if kind == "error":
+            raise ModelBackendError("stream_error", "模型服务中断了生成，未保存部分结果，也未自动重试。")
+    raise ModelBackendError("network", "模型连接中断，未收到完整结果。已完成的内容保留，未自动重试。")
+
+
 def _valid_model(value):
     return isinstance(value, str) and bool(MODEL_NAME.fullmatch(value)) and not value.lower().startswith("sk-")
+
+
+def model_profile(settings):
+    if settings["backend"] == "openai" and urlsplit(settings["base_url"]).hostname == "api.openai.com":
+        return MODEL_PROFILES.get(settings["model"].lower())
+    return None
+
+
+def compatibility_error(settings):
+    profile = model_profile(settings)
+    if not profile:
+        return ""
+    if settings["reasoning_effort"] not in ("", "auto") and settings["reasoning_effort"] not in profile["efforts"]:
+        return "当前模型不支持所选推理强度，请改为服务默认或选择支持的强度。"
+    limit = settings["max_output_tokens"]
+    if isinstance(limit, int) and limit > profile["limit"]:
+        return f"当前模型的最大输出为 {profile['limit']} 个 token，请降低手动上限或选择自动适配。"
+    return ""
+
+
+def request_parameters(settings, kind):
+    """Resolve one request without changing the shared settings or other calls."""
+    profile = model_profile(settings)
+    preferred, column = TASK_ROUTES.get(kind, ("", 1))
+    effort = settings["reasoning_effort"]
+    if effort == "auto":
+        effort = preferred if profile and preferred in profile["efforts"] else ""
+    limit = settings["max_output_tokens"]
+    if limit == "auto":
+        if not profile and settings["reasoning_effort"] == "auto":
+            # Do not guess compatible settings for an unrecognized API.
+            limit = None
+        else:
+            limit = AUTO_LIMITS[effort][column]
+            if profile:
+                limit = min(limit, profile["limit"])
+    return {"reasoning_effort": effort, "max_output_tokens": limit}
+
+
+def output_limit(settings, kind):
+    return request_parameters(settings, kind)["max_output_tokens"]
 
 
 def _validated_settings(value):
@@ -71,11 +179,14 @@ def _validated_settings(value):
         raise ValueError("模型名称格式无效；不要在这里输入密钥。")
     if result["backend"] == "openai" and not result["model"]:
         raise ValueError("使用 API 前请明确填写模型名称。")
-    if not isinstance(result["reasoning_effort"], str) or result["reasoning_effort"] not in {"", "none", "minimal", "low", "medium", "high", "xhigh"}:
+    if model_profile(result):
+        result["model"] = result["model"].lower()
+    effort = result["reasoning_effort"]
+    if not isinstance(effort, str) or (effort != "auto" and effort not in AUTO_LIMITS):
         raise ValueError("推理强度设置无效；可留空以使用模型默认值。")
     limit = result["max_output_tokens"]
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 256 <= limit <= 131072:
-        raise ValueError("单次输出上限应为 256 至 131072 之间的整数，并须符合所选模型限制。")
+    if limit is not None and limit != "auto" and not (type(limit) is int and 256 <= limit <= 131072):
+        raise ValueError("请选择服务默认、自动适配，或输入 256 至 131072 之间的整数。")
     return result
 
 
@@ -127,6 +238,9 @@ class ModelBackend:
             if not isinstance(value, dict):
                 raise ValueError("模型设置应为对象。")
             settings = _validated_settings({**self._settings, **value})
+            problem = compatibility_error(settings)
+            if problem:
+                raise ValueError(problem)
             self.data_root.mkdir(parents=True, exist_ok=True)
             pending = self.settings_path.with_suffix(".json.pending")
             _write_json(pending, settings)
@@ -150,6 +264,9 @@ class ModelBackend:
             return False, "未发现可用 Codex CLI；可检查现有安装，或配置模型 API。"
         if not settings["model"]:
             return False, "请填写 API 模型名称。"
+        problem = compatibility_error(settings)
+        if problem:
+            return False, problem
         if not os.environ.get(settings["key_env"], "").strip():
             return False, "服务进程尚未读取到指定的凭据环境变量；配置环境变量后需重新启动阅读助手。"
         return True, "已在服务进程中读取到 API 凭据；尚未因此验证网络连接、模型权限或余额。"
@@ -164,6 +281,10 @@ class ModelBackend:
             available, message = self._readiness(settings)
             return {
                 "settings": settings,
+                "model_options": {"profiles": MODEL_PROFILES, "auto": {k or "default": v for k, v in AUTO_LIMITS.items()},
+                                  "routes": TASK_ROUTES},
+                "request_parameters": {kind: request_parameters(settings, kind) for kind in TASK_ROUTES}
+                                      if settings["backend"] == "openai" else {},
                 "available": available,
                 "message": message,
                 "label": "Codex CLI" if settings["backend"] == "codex" else "API · " + settings["model"],
@@ -288,14 +409,33 @@ class ModelBackend:
             content.append({"type": "input_image", "image_url": "data:image/png;base64," + encoded})
         body = {"model": settings["model"], "input": [{"role": "user", "content": content}],
                 "text": {"format": {"type": "json_schema", "name": "learning_result", "strict": True, "schema": schema}},
-                "store": False, "max_output_tokens": settings["max_output_tokens"]}
-        if settings["reasoning_effort"]:
-            body["reasoning"] = {"effort": settings["reasoning_effort"]}
+                "store": False}
+        parameters = request_parameters(settings, record["kind"])
+        record.update(parameters)
+        if parameters["max_output_tokens"] is not None:
+            body["max_output_tokens"] = parameters["max_output_tokens"]
+        if parameters["reasoning_effort"]:
+            body["reasoning"] = {"effort": parameters["reasoning_effort"]}
+        # Long requests can outlast a network idle timeout. Keep compatible
+        # providers on their original JSON transport, with no retry or fallback.
+        if settings["base_url"] == DEFAULTS["base_url"] and record["kind"] in ("study", "study_pages", "study_cross", "comparison"):
+            body["stream"] = True
         request = Request(settings["base_url"] + "/responses", data=json.dumps(body).encode("utf-8"),
                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + credential}, method="POST")
+        deadline = time.monotonic() + timeout
         try:
-            with build_opener(NoRedirects()).open(request, timeout=timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            with build_opener(NoRedirects()).open(request, timeout=timeout) as reply:
+                media = getattr(reply, "headers", {}).get("Content-Type", "").split(";")[0].strip().lower()
+                if body.get("stream") and media == "text/event-stream":
+                    response = _read_stream(reply, deadline)
+                else:
+                    raw = reply.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise ModelBackendError("response_too_large", "模型 API 返回内容超过可读取范围；未自动重试。")
+                    try:
+                        response = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        raise ModelBackendError("invalid_response", "模型 API 返回的响应格式无法读取；未自动重试。") from None
         except HTTPError as exc:
             code = exc.code if isinstance(exc.code, int) and 100 <= exc.code <= 599 else 500
             explanations = {401: "凭据无效或已失效", 403: "此账户没有相应访问权限", 404: "服务地址或模型不可用",
@@ -304,14 +444,8 @@ class ModelBackend:
             raise ModelBackendError("http_" + str(code), f"模型 API 请求失败（HTTP {code}）：{detail}。未自动重试。") from None
         except (TimeoutError, subprocess.TimeoutExpired):
             raise ModelBackendError("timeout", "模型 API 超过约定等待时间；未自动重试，请稍后手动继续。") from None
-        except (URLError, HTTPException, ValueError):
+        except (URLError, HTTPException, OSError, ValueError):
             raise ModelBackendError("network", "暂时无法连接模型 API，请检查服务地址和网络；未自动重试。") from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ModelBackendError("response_too_large", "模型 API 返回内容超过可读取范围；未自动重试。")
-        try:
-            response = json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise ModelBackendError("invalid_response", "模型 API 返回的响应格式无法读取；未自动重试。") from None
         if not isinstance(response, dict):
             raise ModelBackendError("invalid_response", "模型 API 返回的响应格式不完整；未自动重试。")
         if credential in json.dumps(response, ensure_ascii=False):
@@ -320,6 +454,9 @@ class ModelBackend:
         if _valid_model(response.get("model")) and response["model"] != credential:
             record["returned_model"] = response["model"]
         if response.get("status") != "completed" or response.get("error"):
+            details = response.get("incomplete_details")
+            if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+                raise ModelBackendError("incomplete", "本次生成达到输出上限，推理也占用额度。请在模型设置中提高上限或使用服务默认，再继续未完成内容。")
             raise ModelBackendError("incomplete", "模型 API 未完整完成生成；请检查输出上限或服务状态后手动继续。")
         pieces = []
         for item in response.get("output", []) if isinstance(response.get("output"), list) else []:

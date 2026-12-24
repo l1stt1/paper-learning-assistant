@@ -3,7 +3,7 @@ import { createLibraryManager } from "/library.js";
 import { createZoteroManager } from "/zotero.js";
 import { createTopicsManager } from "/topics.js";
 import { createStudyManager } from "/study.js";
-import { createModelSettingsManager } from "/model-settings.js";
+import { createModelSettingsManager, parameterLabel } from "/model-settings.js";
 
 "use strict";
 
@@ -57,6 +57,7 @@ import { createModelSettingsManager } from "/model-settings.js";
   const attachmentPage = (value) => Math.max(1, Number.parseInt(value, 10) || 1);
   const cleanZoteroSource = (value) => value && /^[A-Z0-9]{8}$/.test(value.attachment_key || "") ? {
     attachment_key: value.attachment_key, attachment_title: value.attachment_title || value.title || "Zotero 附件",
+    ...(value.content_md5 ? { content_md5: value.content_md5 } : {}),
     page: attachmentPage(value.page), ...(value.page_label ? { page_label: value.page_label } : {}),
   } : null;
   const sourceLabel = (value) => {
@@ -119,6 +120,7 @@ import { createModelSettingsManager } from "/model-settings.js";
     $("question-scope").value = draft.sourceScope === "page" || legacyReference ? "page" : "article";
     $("question-page").value = model.zoteroSource ? attachmentPage(draft.page || model.zoteroSource.page) : pageNumber(draft.page || model.page);
     $("question-depth").value = ["plain", "standard", "deep"].includes(draft.depth) ? draft.depth : "standard";
+    modelSettingsManager?.previewCalls();
     $("include-image").checked = Boolean(draft.includeImage);
     $("capture-concept").checked = Boolean(draft.captureConcept);
     $("concept-term").value = string(draft.term).slice(0, 150);
@@ -664,7 +666,8 @@ import { createModelSettingsManager } from "/model-settings.js";
         article_id: articleId, question, source_scope: $("question-scope").value, reading_page: model.page,
         page: usingPage() ? (model.zoteroSource ? 1 : pageNumber($("question-page").value)) : model.page,
         quote: usingPage() ? $("quote-input").value.trim() : "",
-        zotero_source: usingPage() && model.zoteroSource ? { attachment_key: model.zoteroSource.attachment_key, page: attachmentPage($("question-page").value) } : null,
+        zotero_source: usingPage() && model.zoteroSource ? { attachment_key: model.zoteroSource.attachment_key,
+          page: attachmentPage($("question-page").value), content_md5: model.zoteroSource.content_md5 } : null,
         concept_id: model.conceptId, depth: $("question-depth").value, parent_id: model.parentId,
         generate, include_image: usingPage() && $("include-image").checked, term: captureConcept ? term : "", capture_concept: captureConcept,
       });
@@ -800,6 +803,9 @@ import { createModelSettingsManager } from "/model-settings.js";
   }
 
   function renderQuestionContent(target, question, parentIds) {
+    if (question.request_parameters && ["running", "completed"].includes(question.status)) {
+      target.append(el("p", "field-help call-parameters", parameterLabel(question.request_parameters)));
+    }
     if (question.zotero_source) target.append(el("p", "zotero-answer-source", `来源：${sourceLabel(question.zotero_source)}（附件独立计页）`));
     if (question.status === "running") target.append(el("p", "question-message loading-pulse", "正在结合原文生成解释。问题已保存，可以继续阅读。"));
     if (question.status === "saved") target.append(el("p", "question-message", question.error || "这个问题已保存，尚未调用智能解释。"));

@@ -204,6 +204,9 @@ class ZoteroIntegrationTests(unittest.TestCase):
             self.lib.prompt("existing-paper", q)
         with self.assertRaisesRegex(ZoteroError, "已改变"):
             self.lib.capture({"article_id": "existing-paper", "question": "Follow up after a source change", "parent_id": q["id"]})
+        with self.assertRaisesRegex(ZoteroError, "已改变"):
+            self.lib.capture({"article_id": "existing-paper", "question": "Reuse source", "parent_id": q["id"],
+                              "source_scope": "page", "page": 1, "zotero_source": q["zotero_source"]})
 
     def test_source_followups_and_concepts_do_not_claim_reader_page(self):
         self.link()
