@@ -53,6 +53,59 @@ class ModelBackendTests(unittest.TestCase):
     def generate(self, **kwargs):
         return self.backend.generate(SCHEMA, "Private reading context stays out of usage logs.", [], self.run, **kwargs)
 
+    def stream_transport(self, trailer):
+        opener = Mock()
+        delta = b'event: response.output_text.delta\r\ndata: {"type":"response.output_text.delta","delta":"partial"}\r\n\r\n'
+        reply = io.BytesIO(b": keepalive\r\n\r\n" + delta + trailer)
+        reply.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+        opener.open.return_value = reply
+        return opener
+
+    def test_long_official_calls_use_only_the_complete_stream_result(self):
+        self.api()
+        event = json.dumps(response()).encode()
+        for kind in ("study", "study_pages", "comparison"):
+            opener = self.stream_transport(b'data: {"type":"response.completed",\ndata: "response":' + event + b'}\n\n')
+            with patch.object(models, "build_opener", return_value=opener):
+                self.assertEqual(self.generate(kind=kind), {"answer": "source-bound result"})
+            body = json.loads(opener.open.call_args.args[0].data)
+            self.assertIs(body["stream"], True)
+            self.assertIs(body["store"], False)
+            opener.open.assert_called_once()
+        self.assertEqual(self.backend.status()["usage"]["total_tokens"], 168)
+        self.assertNotIn("partial", (self.run / "answer.json").read_text())
+
+    def test_partial_failed_and_inconsistent_streams_never_save_or_retry(self):
+        self.api()
+        for trailer, code in (
+            (b"", "network"), (b"data: [DONE]\n\n", "network"),
+            (b"data: invalid\n\n", "invalid_response"),
+            (b'data: {"type":"response.completed","response":{"status":"incomplete"}}\n\n', "invalid_response"),
+            (b'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n', "incomplete"),
+            (b'data: {"type":"error","message":"private"}\n\n', "stream_error"),
+        ):
+            with self.subTest(code=code, trailer=trailer):
+                opener = self.stream_transport(trailer)
+                with patch.object(models, "build_opener", return_value=opener):
+                    with self.assertRaises(models.ModelBackendError) as caught:
+                        self.generate(kind="study")
+                self.assertEqual(caught.exception.code, code)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertFalse((self.run / "answer.json").exists())
+                opener.open.assert_called_once()
+
+    def test_stream_limits_and_custom_provider_json_compatibility(self):
+        with self.assertRaises(TimeoutError):
+            models._read_stream(io.BytesIO(), 0)
+        with patch.object(models, "MAX_RESPONSE_BYTES", 8), self.assertRaises(models.ModelBackendError):
+            models._read_stream(io.BytesIO(b"data: 1234\n\n"), float("inf"))
+        for url, kind in (("https://example.invalid/v1", "study"), (models.DEFAULTS["base_url"], "question")):
+            self.api(base_url=url)
+            opener = self.fake_transport(response())
+            with patch.object(models, "build_opener", return_value=opener):
+                self.assertEqual(self.generate(kind=kind), {"answer": "source-bound result"})
+            self.assertNotIn("stream", json.loads(opener.open.call_args.args[0].data))
+
     def restored_backend(self, settings, marker):
         self.backend.data_root.mkdir(parents=True, exist_ok=True)
         self.backend.settings_path.write_text(json.dumps(settings), encoding="utf-8")

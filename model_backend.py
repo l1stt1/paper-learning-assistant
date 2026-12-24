@@ -60,6 +60,46 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def _read_stream(response, deadline):
+    """Read Responses API SSE to the terminal event. Never publish partial deltas."""
+    data = []
+    size = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        line = response.readline(MAX_RESPONSE_BYTES + 1)
+        size += len(line)
+        if size > MAX_RESPONSE_BYTES:
+            raise ModelBackendError("response_too_large", "模型 API 返回的单次事件过大，未保存结果。")
+        if not line:
+            break
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+        if line:
+            continue
+        size = 0
+        if not data:
+            continue
+        payload = b"\n".join(data)
+        data.clear()
+        if payload == b"[DONE]":
+            break
+        try:
+            event = json.loads(payload)
+        except (ValueError, UnicodeError):
+            raise ModelBackendError("invalid_response", "模型 API 返回的事件无法读取，未保存部分结果。") from None
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind in ("response.completed", "response.incomplete", "response.failed"):
+            result = event.get("response")
+            if not isinstance(result, dict) or result.get("status") != kind.split(".")[1]:
+                raise ModelBackendError("invalid_response", "模型 API 返回的结束状态不一致，未保存部分结果。")
+            return result
+        if kind == "error":
+            raise ModelBackendError("stream_error", "模型服务中断了生成，未保存部分结果，也未自动重试。")
+    raise ModelBackendError("network", "模型连接中断，未收到完整结果。已完成的内容保留，未自动重试。")
+
+
 def _valid_model(value):
     return isinstance(value, str) and bool(MODEL_NAME.fullmatch(value)) and not value.lower().startswith("sk-")
 
@@ -348,11 +388,26 @@ class ModelBackend:
             body["max_output_tokens"] = limit
         if settings["reasoning_effort"]:
             body["reasoning"] = {"effort": settings["reasoning_effort"]}
+        # Long requests can outlast a network idle timeout. Keep compatible
+        # providers on their original JSON transport, with no retry or fallback.
+        if settings["base_url"] == DEFAULTS["base_url"] and record["kind"] in ("study", "study_pages", "comparison"):
+            body["stream"] = True
         request = Request(settings["base_url"] + "/responses", data=json.dumps(body).encode("utf-8"),
                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + credential}, method="POST")
+        deadline = time.monotonic() + timeout
         try:
-            with build_opener(NoRedirects()).open(request, timeout=timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            with build_opener(NoRedirects()).open(request, timeout=timeout) as reply:
+                media = getattr(reply, "headers", {}).get("Content-Type", "").split(";")[0].strip().lower()
+                if body.get("stream") and media == "text/event-stream":
+                    response = _read_stream(reply, deadline)
+                else:
+                    raw = reply.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise ModelBackendError("response_too_large", "模型 API 返回内容超过可读取范围；未自动重试。")
+                    try:
+                        response = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        raise ModelBackendError("invalid_response", "模型 API 返回的响应格式无法读取；未自动重试。") from None
         except HTTPError as exc:
             code = exc.code if isinstance(exc.code, int) and 100 <= exc.code <= 599 else 500
             explanations = {401: "凭据无效或已失效", 403: "此账户没有相应访问权限", 404: "服务地址或模型不可用",
@@ -361,14 +416,8 @@ class ModelBackend:
             raise ModelBackendError("http_" + str(code), f"模型 API 请求失败（HTTP {code}）：{detail}。未自动重试。") from None
         except (TimeoutError, subprocess.TimeoutExpired):
             raise ModelBackendError("timeout", "模型 API 超过约定等待时间；未自动重试，请稍后手动继续。") from None
-        except (URLError, HTTPException, ValueError):
+        except (URLError, HTTPException, OSError, ValueError):
             raise ModelBackendError("network", "暂时无法连接模型 API，请检查服务地址和网络；未自动重试。") from None
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise ModelBackendError("response_too_large", "模型 API 返回内容超过可读取范围；未自动重试。")
-        try:
-            response = json.loads(raw)
-        except (ValueError, UnicodeError):
-            raise ModelBackendError("invalid_response", "模型 API 返回的响应格式无法读取；未自动重试。") from None
         if not isinstance(response, dict):
             raise ModelBackendError("invalid_response", "模型 API 返回的响应格式不完整；未自动重试。")
         if credential in json.dumps(response, ensure_ascii=False):
