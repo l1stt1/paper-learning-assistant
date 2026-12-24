@@ -178,6 +178,51 @@ class ModelBackendTests(unittest.TestCase):
             self.assertNotIn(FAKE_CREDENTIAL, contents)
             self.assertNotIn("Read this figure", contents)
 
+    def test_output_modes_apply_to_requests_and_survive_reopening(self):
+        self.api(model="gpt-6.3-Astra", reasoning_effort="high")
+        self.assertEqual(self.backend.settings()["model"], "gpt-6.3-astra")
+        self.assertIsNone(self.backend.settings()["max_output_tokens"])
+        for value, kind, expected in [(None, "study", None), ("auto", "question", 32768),
+                                       ("auto", "study_pages", 32768), ("auto", "study", 49152),
+                                       ("auto", "comparison", 49152), (16384, "study", 16384)]:
+            with self.subTest(value=value, kind=kind):
+                self.backend.configure({"max_output_tokens": value})
+                reopened = models.ModelBackend(self.backend.data_root, lambda: None)
+                self.assertEqual(reopened.settings()["max_output_tokens"], value)
+                opener = self.fake_transport(response())
+                with patch.object(models, "build_opener", return_value=opener):
+                    reopened.generate(SCHEMA, "Brief", [], self.run, kind=kind)
+                body = json.loads(opener.open.call_args.args[0].data)
+                self.assertEqual(body["reasoning"], {"effort": "high"})
+                if expected is None:
+                    self.assertNotIn("max_output_tokens", body)
+                else:
+                    self.assertEqual(body["max_output_tokens"], expected)
+        self.backend.configure({"max_output_tokens": None, "reasoning_effort": ""})
+        opener = self.fake_transport(response())
+        with patch.object(models, "build_opener", return_value=opener):
+            self.generate()
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertNotIn("max_output_tokens", body)
+        self.assertNotIn("reasoning", body)
+
+    def test_known_limits_are_checked_before_save_and_custom_endpoints_stay_independent(self):
+        self.api(model="gpt-6-luna", reasoning_effort="none", max_output_tokens="auto")
+        saved = self.backend.settings_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "推理强度"):
+            self.backend.configure({"model": "gpt-6.3-astra"})
+        with self.assertRaisesRegex(ValueError, "128000"):
+            self.backend.configure({"max_output_tokens": 131072})
+        self.assertEqual(self.backend.settings_path.read_bytes(), saved)
+        self.backend.configure({"model": "gpt-6.3-astra", "reasoning_effort": "max"})
+        self.assertEqual(models.output_limit(self.backend.settings(), "question"), 65536)
+        self.backend.configure({"model": "gpt-4o", "reasoning_effort": ""})
+        self.assertEqual(models.output_limit(self.backend.settings(), "study"), 16384)
+        self.backend.configure({"base_url": "https://example.invalid/v1", "model": "gpt-6.3-Astra",
+                                "reasoning_effort": "none", "max_output_tokens": 131072})
+        self.assertEqual(self.backend.settings()["model"], "gpt-6.3-Astra")
+        self.assertEqual(models.output_limit(self.backend.settings(), "study"), 131072)
+
     def test_api_readiness_is_local_and_no_missing_configuration_request(self):
         with patch.object(models, "build_opener") as network:
             self.api()

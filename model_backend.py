@@ -22,7 +22,24 @@ DEFAULTS = {
     "model": "",
     "key_env": "OPENAI_API_KEY",
     "reasoning_effort": "",
-    "max_output_tokens": 16384,
+    # None omits the parameter, "auto" uses a task budget, integers are manual.
+    # Existing settings keep their saved numeric ceiling.
+    "max_output_tokens": None,
+}
+# Client-side budgets, not provider defaults. The form uses the same table.
+# First column: questions and page batches. Second: longer study and comparison calls.
+AUTO_LIMITS = {
+    "none": (4096, 8192), "minimal": (8192, 16384), "low": (8192, 16384),
+    "": (16384, 32768), "medium": (16384, 32768), "high": (32768, 49152),
+    "xhigh": (49152, 65536), "max": (65536, 98304),
+}
+REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+MODEL_PROFILES = {
+    **{name: {"efforts": REASONING_LEVELS, "limit": 128000}
+       for name in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol")},
+    **{name: {"efforts": ["none", *REASONING_LEVELS], "limit": 128000}
+       for name in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra")},
+    "gpt-4o": {"efforts": [], "limit": 16384},
 }
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,119}\Z")
@@ -45,6 +62,34 @@ class NoRedirects(HTTPRedirectHandler):
 
 def _valid_model(value):
     return isinstance(value, str) and bool(MODEL_NAME.fullmatch(value)) and not value.lower().startswith("sk-")
+
+
+def model_profile(settings):
+    if settings["backend"] == "openai" and urlsplit(settings["base_url"]).hostname == "api.openai.com":
+        return MODEL_PROFILES.get(settings["model"].lower())
+    return None
+
+
+def compatibility_error(settings):
+    profile = model_profile(settings)
+    if not profile:
+        return ""
+    if settings["reasoning_effort"] and settings["reasoning_effort"] not in profile["efforts"]:
+        return "当前模型不支持所选推理强度，请改为服务默认或选择支持的强度。"
+    limit = settings["max_output_tokens"]
+    if isinstance(limit, int) and limit > profile["limit"]:
+        return f"当前模型的最大输出为 {profile['limit']} 个 token，请降低手动上限或选择自动适配。"
+    return ""
+
+
+def output_limit(settings, kind):
+    limit = settings["max_output_tokens"]
+    if limit != "auto":
+        return limit
+    short, long = AUTO_LIMITS[settings["reasoning_effort"]]
+    target = short if kind in ("question", "study_pages") else long
+    profile = model_profile(settings)
+    return min(target, profile["limit"]) if profile else target
 
 
 def _validated_settings(value):
@@ -71,11 +116,13 @@ def _validated_settings(value):
         raise ValueError("模型名称格式无效；不要在这里输入密钥。")
     if result["backend"] == "openai" and not result["model"]:
         raise ValueError("使用 API 前请明确填写模型名称。")
-    if not isinstance(result["reasoning_effort"], str) or result["reasoning_effort"] not in {"", "none", "minimal", "low", "medium", "high", "xhigh"}:
+    if model_profile(result):
+        result["model"] = result["model"].lower()
+    if not isinstance(result["reasoning_effort"], str) or result["reasoning_effort"] not in AUTO_LIMITS:
         raise ValueError("推理强度设置无效；可留空以使用模型默认值。")
     limit = result["max_output_tokens"]
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 256 <= limit <= 131072:
-        raise ValueError("单次输出上限应为 256 至 131072 之间的整数，并须符合所选模型限制。")
+    if limit is not None and limit != "auto" and not (type(limit) is int and 256 <= limit <= 131072):
+        raise ValueError("请选择服务默认、自动适配，或输入 256 至 131072 之间的整数。")
     return result
 
 
@@ -127,6 +174,9 @@ class ModelBackend:
             if not isinstance(value, dict):
                 raise ValueError("模型设置应为对象。")
             settings = _validated_settings({**self._settings, **value})
+            problem = compatibility_error(settings)
+            if problem:
+                raise ValueError(problem)
             self.data_root.mkdir(parents=True, exist_ok=True)
             pending = self.settings_path.with_suffix(".json.pending")
             _write_json(pending, settings)
@@ -150,6 +200,9 @@ class ModelBackend:
             return False, "未发现可用 Codex CLI；可检查现有安装，或配置模型 API。"
         if not settings["model"]:
             return False, "请填写 API 模型名称。"
+        problem = compatibility_error(settings)
+        if problem:
+            return False, problem
         if not os.environ.get(settings["key_env"], "").strip():
             return False, "服务进程尚未读取到指定的凭据环境变量；配置环境变量后需重新启动阅读助手。"
         return True, "已在服务进程中读取到 API 凭据；尚未因此验证网络连接、模型权限或余额。"
@@ -164,6 +217,7 @@ class ModelBackend:
             available, message = self._readiness(settings)
             return {
                 "settings": settings,
+                "model_options": {"profiles": MODEL_PROFILES, "auto": {k or "default": v for k, v in AUTO_LIMITS.items()}},
                 "available": available,
                 "message": message,
                 "label": "Codex CLI" if settings["backend"] == "codex" else "API · " + settings["model"],
@@ -288,7 +342,10 @@ class ModelBackend:
             content.append({"type": "input_image", "image_url": "data:image/png;base64," + encoded})
         body = {"model": settings["model"], "input": [{"role": "user", "content": content}],
                 "text": {"format": {"type": "json_schema", "name": "learning_result", "strict": True, "schema": schema}},
-                "store": False, "max_output_tokens": settings["max_output_tokens"]}
+                "store": False}
+        limit = output_limit(settings, record["kind"])
+        if limit is not None:
+            body["max_output_tokens"] = limit
         if settings["reasoning_effort"]:
             body["reasoning"] = {"effort": settings["reasoning_effort"]}
         request = Request(settings["base_url"] + "/responses", data=json.dumps(body).encode("utf-8"),
@@ -320,6 +377,9 @@ class ModelBackend:
         if _valid_model(response.get("model")) and response["model"] != credential:
             record["returned_model"] = response["model"]
         if response.get("status") != "completed" or response.get("error"):
+            details = response.get("incomplete_details")
+            if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+                raise ModelBackendError("incomplete", "本次生成达到输出上限，推理也占用额度。请在模型设置中提高上限或使用服务默认，再继续未完成内容。")
             raise ModelBackendError("incomplete", "模型 API 未完整完成生成；请检查输出上限或服务状态后手动继续。")
         pieces = []
         for item in response.get("output", []) if isinstance(response.get("output"), list) else []:

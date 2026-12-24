@@ -138,6 +138,7 @@
               <label class="checkbox-line" for="include-image"><input id="include-image" type="checkbox"><span>同时发送此页原图<span class="field-note">适合图表问题</span></span></label>
             </fieldset>
             <label for="question-depth">解释深度</label><select id="question-depth"><option value="plain">通俗 · 直觉和例子</option><option value="standard" selected>标准 · 方法与证据</option><option value="deep">深入 · 技术细节与边界</option></select>
+            <p class="field-help">只影响讲解方式。推理强度可在「模型设置」里调整。</p>
             <div class="submit-row"><button id="save-question" class="button subtle" type="submit" data-generate="false">只保存问题</button><button id="explain-question" class="button primary" type="submit" data-generate="true">智能解释并保存</button></div>
           <p id="ai-disclosure" class="privacy-note">只有点击智能解释时，才会将问题、相关原文、有限追问历史、学习状态及旧个人笔记摘录发送给<span class="model-service-label">当前选择的模型服务</span>；勾选后还会发送引用页图。离线预制释义随时可看。</p>
           </form>
@@ -162,10 +163,29 @@
           <p class="field-help">API 服务须兼容 Responses 接口；所选模型需支持图片输入和 JSON 结构化输出。调用费用与额度由该 API 服务结算。</p>
           <label for="model-api-url">API 服务地址</label><input id="model-api-url" type="url" required maxlength="500" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false">
           <p class="field-help">填写 HTTPS 基础地址，不含密钥、用户名或查询参数。</p>
-          <label for="model-api-name">模型名称</label><input id="model-api-name" type="text" required maxlength="160" placeholder="填写服务提供的完整模型名称" autocomplete="off" spellcheck="false">
+          <label for="model-api-name">模型名称</label><input id="model-api-name" list="model-names" type="text" required maxlength="160" placeholder="选择常用模型或填写完整名称" autocomplete="off" spellcheck="false">
+          <datalist id="model-names"></datalist>
           <label for="model-key-env">密钥所在的环境变量名</label><input id="model-key-env" type="text" required maxlength="120" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="OPENAI_API_KEY" autocomplete="off" spellcheck="false" aria-describedby="model-key-help">
           <p id="model-key-help" class="field-help">这里只填写变量名，不要粘贴密钥。后台从你管理的环境变量中读取凭据，网页不接收或保存密钥。新设置系统环境变量后可能需要重启阅读助手服务。</p>
-          <details class="model-advanced"><summary>调用参数</summary><div class="model-settings-grid"><div><label for="model-reasoning">推理强度</label><select id="model-reasoning"><option value="">使用服务默认值</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></div><div><label for="model-output-limit">最大输出 token 数</label><input id="model-output-limit" type="number" required min="256" max="131072" step="1" value="16384"></div></div><p class="field-help">只选择该模型支持的推理强度；输出上限过小可能截断长篇整理结果。</p></details>
+          <details class="model-advanced" open>
+            <summary>调用参数</summary>
+            <div class="model-settings-grid">
+              <div><label for="model-reasoning">推理强度</label><select id="model-reasoning">
+                <option value="">使用服务默认值</option><option value="none">none</option><option value="minimal">minimal</option>
+                <option value="low">low</option><option value="medium">medium</option><option value="high">high</option>
+                <option value="xhigh">xhigh</option><option value="max">max</option>
+              </select></div>
+              <div><label for="model-output-mode">最大输出 token 数</label><select id="model-output-mode">
+                <option value="default">服务默认</option><option value="auto">自动适配</option><option value="manual">手动设置</option>
+              </select></div>
+            </div>
+            <div id="model-output-manual" hidden>
+              <label for="model-output-limit">每次请求的输出上限（含推理）</label>
+              <input id="model-output-limit" type="number" required disabled min="256" max="131072" step="1" value="16384">
+            </div>
+            <p class="field-help" id="model-output-help" aria-live="polite"></p>
+            <p class="field-help is-error" id="model-compatibility" role="alert" hidden></p>
+          </details>
         </fieldset>
       </fieldset>
       <div class="model-settings-actions"><button id="model-settings-save" class="button primary" type="submit" disabled>保存设置</button><button id="model-settings-refresh" class="button subtle" type="button">重新读取状态</button></div>
